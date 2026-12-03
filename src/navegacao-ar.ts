@@ -15,7 +15,9 @@ const POS_DEADZONE = 0.02
 const GRID_CELL_SIZE = 0.35
 const REPATH_INTERVAL_MS = 1500 // recálculo periódico da rota (a rota fica estável)
 const OFF_ROUTE_REPATH = 1.5 // m: fora da rota mais do que isto -> recalcula já
-const MAX_WALK_SPEED = 2.5 // m/s: saltos mais rápidos são erros de tracking
+const JUMP_DIST = 0.5 // m num só frame: descontinuidade de tracking (reset/relocalização)
+const JUMP_SPEED = 5 // m/s: ...e mais rápido do que uma pessoa se pode mover
+const JUMP_YAW = Math.PI / 4 // 45° num só frame: o rumo do tracking foi reposto
 const ROUTE_SNAP_RADIUS = 1.2 // m: só "puxa" para a rota se estiver perto dela
 const ROUTE_SNAP_STRENGTH = 0.5 // 0 = sem efeito, 1 = colado à rota
 
@@ -88,7 +90,14 @@ const state = {
   smoothArrowPos: {x: 0, y: 0, z: 0},
   smoothYaw: 0,
   smoothReadyAt: 0,
-  filtPos: {x: 0, y: 0, z: 0}, // posição bruta filtrada (sem saltos)
+  filtPos: {x: 0, y: 0, z: 0}, // posição no referencial do mapa (sem saltos)
+  // Correção aplicada ao tracking após resets: raw = Rot(fixYaw) * nav + fixT
+  fixYaw: 0,
+  fixTx: 0,
+  fixTz: 0,
+  lastRaw: null as null | {x: number, z: number, yaw: number},
+  lastNav: null as null | {x: number, z: number, yaw: number},
+  trackingResets: 0,
   displayPos: {x: 0, y: 0, z: 0}, // posição final usada (suavizada + rota)
   trackingLimited: false,
   trackingReason: '',
@@ -2084,6 +2093,12 @@ ecs.registerComponent({
     state.rawCamPos = null
     state.rawCamDir = null
     state.smoothReady = false
+    state.fixYaw = 0
+    state.fixTx = 0
+    state.fixTz = 0
+    state.lastRaw = null
+    state.lastNav = null
+    state.trackingResets = 0
     state.smoothDist = -1
     state.lastTickTime = performance.now()
     state.currentDirMode = ''
@@ -2253,6 +2268,7 @@ ecs.registerComponent({
     let rawZ = 0
     let rawFx = 0
     let rawFz = -1
+    let rawHoriz = 0
 
     const activeThreeCam = world.three?.activeCamera
     if (activeThreeCam) {
@@ -2267,6 +2283,7 @@ ecs.registerComponent({
       rawZ = state.rawCamPos.z
 
       const dirLen = Math.hypot(state.rawCamDir.x, state.rawCamDir.z)
+      rawHoriz = dirLen
       if (dirLen > 0.0001) {
         rawFx = state.rawCamDir.x / dirLen
         rawFz = state.rawCamDir.z / dirLen
@@ -2286,29 +2303,73 @@ ecs.registerComponent({
 
     installTrackingListener(world)
 
-    // 4a. Filtro de saltos: a posição não pode andar mais depressa do que uma
-    // pessoa. Saltos de tracking (relocalização) são absorvidos a essa
-    // velocidade em vez de "teletransportar". Com teclas WASD (simulador) ou no
-    // arranque segue diretamente.
+    // 4a. Continuidade após resets de tracking. Quando o tracking do telemóvel
+    // perde a posição, reinicia (normalmente de volta ao ponto de partida) ou
+    // relocaliza no sítio errado: a câmara "salta" num único frame. Um salto
+    // assim não é movimento real, por isso o utilizador fica onde estava e a
+    // diferença passa a ser compensada (posição e rumo) daí em diante.
     const keyboardActive = !!(keys.w || keys.a || keys.s || keys.d ||
-      keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
+      keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright ||
+      keys.q || keys.e)
     const settlingNow = !state.smoothReady || now - state.smoothReadyAt < START_SETTLE_MS
-    if (settlingNow || keyboardActive) {
-      state.filtPos = {x: rawX, y: rawY, z: rawZ}
-    } else {
-      const jx = rawX - state.filtPos.x
-      const jz = rawZ - state.filtPos.z
-      const jd = Math.hypot(jx, jz)
-      const maxStep = MAX_WALK_SPEED * dt
-      if (jd > maxStep) {
-        state.filtPos.x += (jx / jd) * maxStep
-        state.filtPos.z += (jz / jd) * maxStep
-      } else {
-        state.filtPos.x = rawX
-        state.filtPos.z = rawZ
+    // O rumo só é fiável se a câmara não estiver a apontar a direito para
+    // baixo/cima (aí a projeção horizontal fica instável).
+    const yawReliable = rawHoriz > 0.5
+    const rawYaw = Math.atan2(rawFx, rawFz)
+
+    if (state.lastRaw && state.lastNav && !settlingNow && !keyboardActive) {
+      const jd = Math.hypot(rawX - state.lastRaw.x, rawZ - state.lastRaw.z)
+      const yawJump = yawReliable
+        ? Math.abs(normalizeAngle(rawYaw - state.lastRaw.yaw))
+        : 0
+      const posJump = jd > JUMP_DIST && jd / dt > JUMP_SPEED
+      if (posJump || yawJump > JUMP_YAW) {
+        if (yawReliable) state.fixYaw = normalizeAngle(rawYaw - state.lastNav.yaw)
+        const c = Math.cos(state.fixYaw)
+        const sn = Math.sin(state.fixYaw)
+        state.fixTx = rawX - (state.lastNav.x * c + state.lastNav.z * sn)
+        state.fixTz = rawZ - (state.lastNav.z * c - state.lastNav.x * sn)
+        state.trackingResets += 1
+        console.log('[navegacao-ar] tracking reset compensado', {
+          n: state.trackingResets,
+          salto: jd.toFixed(2),
+          rumo: ((yawJump * 180) / Math.PI).toFixed(0),
+        })
       }
-      state.filtPos.y = rawY
     }
+
+    // raw (tracking) -> nav (referencial do mapa): nav = Rot(-fixYaw) * (raw - fixT)
+    const fixC = Math.cos(state.fixYaw)
+    const fixS = Math.sin(state.fixYaw)
+    const relX = rawX - state.fixTx
+    const relZ = rawZ - state.fixTz
+    const navX = relX * fixC - relZ * fixS
+    const navZ = relZ * fixC + relX * fixS
+    const navYaw = rawYaw - state.fixYaw
+
+    state.lastRaw = yawReliable || !state.lastRaw
+      ? {x: rawX, z: rawZ, yaw: rawYaw}
+      : {x: rawX, z: rawZ, yaw: state.lastRaw.yaw}
+    state.lastNav = yawReliable || !state.lastNav
+      ? {x: navX, z: navZ, yaw: navYaw}
+      : {x: navX, z: navZ, yaw: state.lastNav.yaw}
+
+    // A seta AR é desenhada pela câmara real, no referencial do tracking
+    const arRawX = rawX
+    const arRawZ = rawZ
+    rawX = navX
+    rawZ = navZ
+    if (yawReliable) {
+      rawFx = Math.sin(navYaw)
+      rawFz = Math.cos(navYaw)
+    } else {
+      // Rumo pouco fiável: roda a direção bruta com a correção atual
+      const fxN = rawFx * fixC - rawFz * fixS
+      const fzN = rawFz * fixC + rawFx * fixS
+      rawFx = fxN
+      rawFz = fzN
+    }
+    state.filtPos = {x: rawX, y: rawY, z: rawZ}
     const fltX = state.filtPos.x
     const fltY = state.filtPos.y
     const fltZ = state.filtPos.z
@@ -2431,9 +2492,13 @@ ecs.registerComponent({
       // Ancorada à posição REAL da câmara (sem atraso), para nunca ficar para
       // trás ao andar depressa. A suavização mantém-se apenas na direção do
       // olhar (smoothDir) e na altura, o que evita tremer ao rodar o telemóvel.
-      state.smoothArrowPos.x = rawX + fx * distFront
+      // A direção (referencial do mapa) é convertida para o referencial do
+      // tracking, onde a câmara real desenha a seta.
+      const arFx = fx * fixC + fz * fixS
+      const arFz = fz * fixC - fx * fixS
+      state.smoothArrowPos.x = arRawX + arFx * distFront
       state.smoothArrowPos.y += (camY + yOffset - state.smoothArrowPos.y) * posAlpha
-      state.smoothArrowPos.z = rawZ + fz * distFront
+      state.smoothArrowPos.z = arRawZ + arFz * distFront
 
 
       // A direção é medida a partir da câmara (origem do caminho A*), não da
@@ -2455,17 +2520,18 @@ ecs.registerComponent({
       // direção legível mesmo quando a seta é vista de trás.
       const pulseAmp = pulsarSeta ?? 0.08
       const pulse = pulseAmp > 0 ? Math.sin((now / 1000) * Math.PI * 2 * 0.9) * pulseAmp : 0
+      const arYaw = state.smoothYaw + state.fixYaw
       ecs.Position.set(world, setaAR, {
-        x: state.smoothArrowPos.x + Math.sin(state.smoothYaw) * pulse,
+        x: state.smoothArrowPos.x + Math.sin(arYaw) * pulse,
         y: state.smoothArrowPos.y,
-        z: state.smoothArrowPos.z + Math.cos(state.smoothYaw) * pulse,
+        z: state.smoothArrowPos.z + Math.cos(arYaw) * pulse,
       })
 
       // Yaw (Y) * Pitch (X): levanta a ponta para que a face superior fique
       // virada para a câmara, em vez de ser vista de perfil.
       const pitchRad = (-(inclinacaoSeta ?? 35) * Math.PI) / 180
-      const sy = Math.sin(state.smoothYaw / 2)
-      const cy = Math.cos(state.smoothYaw / 2)
+      const sy = Math.sin(arYaw / 2)
+      const cy = Math.cos(arYaw / 2)
       const sx = Math.sin(pitchRad / 2)
       const cx = Math.cos(pitchRad / 2)
       ecs.Quaternion.set(world, setaAR, {
