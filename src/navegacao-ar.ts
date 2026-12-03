@@ -826,6 +826,7 @@ const updateTrackingBanner = () => {
 
 const onTrackingStatus = (event: any) => {
   const d = event?.data ?? event ?? {}
+  console.log('[navegacao-ar] trackingstatus', d?.status, d?.reason)
   state.trackingLimited = String(d.status || '').toUpperCase() === 'LIMITED'
   state.trackingReason = String(d.reason || '').toUpperCase()
   updateTrackingBanner()
@@ -1941,7 +1942,7 @@ const installRendererHook = (world: any) => {
 
     if (state.mapObject) state.mapObject.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = false
-    if (state.arrowObject) state.arrowObject.visible = !state.exitReached && !state.trackingLimited
+    if (state.arrowObject) state.arrowObject.visible = !state.exitReached
     originalRender(renderScene, camera)
 
     state.renderingMinimap = true
@@ -2288,13 +2289,13 @@ ecs.registerComponent({
     // 4a. Filtro de saltos: a posição não pode andar mais depressa do que uma
     // pessoa. Saltos de tracking (relocalização) são absorvidos a essa
     // velocidade em vez de "teletransportar". Com teclas WASD (simulador) ou no
-    // arranque segue diretamente. Com tracking limitado, a posição congela.
+    // arranque segue diretamente.
     const keyboardActive = !!(keys.w || keys.a || keys.s || keys.d ||
       keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
     const settlingNow = !state.smoothReady || now - state.smoothReadyAt < START_SETTLE_MS
     if (settlingNow || keyboardActive) {
       state.filtPos = {x: rawX, y: rawY, z: rawZ}
-    } else if (!state.trackingLimited) {
+    } else {
       const jx = rawX - state.filtPos.x
       const jz = rawZ - state.filtPos.z
       const jd = Math.hypot(jx, jz)
