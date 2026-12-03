@@ -9,6 +9,8 @@ const MINIMAP_HEIGHT_RATIO = 0.28
 const TEST_SPEED = 0.08
 const TEST_TURN_SPEED = 0.035 // rad por frame (~2°)
 const START_SETTLE_MS = 1000 // no arranque segue a câmara sem suavização
+const MAP_SETTLE_MS = 1500 // espera do mapa carregado antes de construir a grelha (1x)
+const MAX_PIXEL_RATIO = 2 // resolução máxima de renderização (ecrãs de alta densidade)
 const CHECKIN_AUTO_DISMISS_MS = 10000 // fecha o cartão de chegada após 10 s
 const CHECKIN_DISMISS_DISTANCE = 5 // ...ou quando o utilizador se afasta 5 m do alvo
 const POS_DEADZONE = 0.02
@@ -109,6 +111,9 @@ const state = {
   // Navegação e Pathfinding com Bloqueios
   navGrid: null as NavGrid | null,
   lastGridBuildTime: 0,
+  mapSeenAt: 0,
+  pixelRatioCapAttempts: 0,
+  pixelRatioCapGaveUp: false,
   lastPathCalcTime: 0,
   lastPathStopKey: '',
   currentWaypoints: [] as WorldPoint[],
@@ -1915,6 +1920,32 @@ const renderMinimapPass = (
   }
 }
 
+// Limita a resolução de renderização a MAX_PIXEL_RATIO em ecrãs de alta
+// densidade (ex.: Pixel 10 Pro XL), reduzindo bastante o trabalho da GPU.
+// Se o motor do 8th Wall voltar a redimensionar o canvas acima do limite,
+// desiste após algumas tentativas para não "lutar" com ele a cada frame.
+const capRendererPixelRatio = (renderer: any) => {
+  if (!renderer || state.pixelRatioCapGaveUp) return
+  const canvas = renderer.domElement
+  if (!canvas || !canvas.clientWidth || !canvas.clientHeight) return
+  const effective = canvas.width / canvas.clientWidth
+  if (effective <= MAX_PIXEL_RATIO + 0.05) return
+
+  if (state.pixelRatioCapAttempts >= 3) {
+    state.pixelRatioCapGaveUp = true
+    console.warn('[navegacao-ar] o motor redimensiona o canvas; limite de resolução não aplicado')
+    return
+  }
+  state.pixelRatioCapAttempts += 1
+  renderer.setPixelRatio?.(MAX_PIXEL_RATIO)
+  renderer.setSize?.(canvas.clientWidth, canvas.clientHeight, false)
+  console.log('[navegacao-ar] resolução limitada', {
+    antes: effective.toFixed(2),
+    depois: MAX_PIXEL_RATIO,
+    canvas: `${canvas.width}x${canvas.height}`,
+  })
+}
+
 const installRendererHook = (world: any) => {
   const renderer = world.three?.renderer
   const scene = world.three?.scene
@@ -2105,6 +2136,7 @@ ecs.registerComponent({
     state.lastDirLabel = ''
     state.navGrid = null
     state.lastGridBuildTime = 0
+    state.mapSeenAt = 0
     state.lastPathCalcTime = 0
     state.lastPathStopKey = ''
     state.currentWaypoints = []
@@ -2163,20 +2195,32 @@ ecs.registerComponent({
     state.minimapHeight = Math.max(2, alturaMinimap || 12)
 
     installRendererHook(world)
+    capRendererPixelRatio(world.three?.renderer)
 
     const currentMapObj = mapa3D ? world.three?.entityToObject?.get?.(mapa3D) : null
     if (currentMapObj) {
       state.mapObject = currentMapObj
     }
 
-    if (
-      state.mapObject &&
-      (!state.navGrid || (state.lastGridBuildTime > 0 && now - state.lastGridBuildTime > 1500))
-    ) {
-      const built = rebuildNavigationGrid(world, state.mapObject, grupoBloqueios)
-      if (built) {
-        state.lastGridBuildTime = state.lastGridBuildTime === 0 ? now : -1
-        state.lastPathCalcTime = 0
+    // Grelha de navegação construída UMA só vez. Percorrer os ~311k
+    // triângulos do mapa bloqueia a página, por isso espera-se que o modelo
+    // esteja carregado e estável (MAP_SETTLE_MS) e constrói-se uma vez. Até lá a
+    // rota é uma linha reta até ao alvo.
+    if (state.mapObject && !state.navGrid) {
+      if (!state.mapSeenAt) {
+        let hasMesh = false
+        state.mapObject.traverse((n: any) => {
+          if (n.isMesh) hasMesh = true
+        })
+        if (hasMesh) state.mapSeenAt = now
+      } else if (now - state.mapSeenAt >= MAP_SETTLE_MS) {
+        const built = rebuildNavigationGrid(world, state.mapObject, grupoBloqueios)
+        if (built) {
+          state.lastGridBuildTime = now
+          state.lastPathCalcTime = 0
+        } else {
+          state.mapSeenAt = now // tenta de novo mais tarde
+        }
       }
     }
 
