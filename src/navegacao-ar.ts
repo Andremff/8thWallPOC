@@ -8,11 +8,16 @@ const UI_ID = 'ar-nav-layout'
 const MINIMAP_HEIGHT_RATIO = 0.28
 const TEST_SPEED = 0.08
 const TEST_TURN_SPEED = 0.035 // rad por frame (~2°)
+const START_SETTLE_MS = 1000 // no arranque segue a câmara sem suavização
 const CHECKIN_AUTO_DISMISS_MS = 10000 // fecha o cartão de chegada após 10 s
 const CHECKIN_DISMISS_DISTANCE = 5 // ...ou quando o utilizador se afasta 5 m do alvo
 const POS_DEADZONE = 0.02
 const GRID_CELL_SIZE = 0.35
-const REPATH_INTERVAL_MS = 250
+const REPATH_INTERVAL_MS = 1500 // recálculo periódico da rota (a rota fica estável)
+const OFF_ROUTE_REPATH = 1.5 // m: fora da rota mais do que isto -> recalcula já
+const MAX_WALK_SPEED = 2.5 // m/s: saltos mais rápidos são erros de tracking
+const ROUTE_SNAP_RADIUS = 1.2 // m: só "puxa" para a rota se estiver perto dela
+const ROUTE_SNAP_STRENGTH = 0.5 // 0 = sem efeito, 1 = colado à rota
 
 type DirectionMode = 'arrived' | 'front' | 'right' | 'left' | 'back'
 
@@ -82,6 +87,13 @@ const state = {
   smoothDir: {x: 0, z: -1},
   smoothArrowPos: {x: 0, y: 0, z: 0},
   smoothYaw: 0,
+  smoothReadyAt: 0,
+  filtPos: {x: 0, y: 0, z: 0}, // posição bruta filtrada (sem saltos)
+  displayPos: {x: 0, y: 0, z: 0}, // posição final usada (suavizada + rota)
+  trackingLimited: false,
+  trackingReason: '',
+  trackingWorld: null as any,
+  trackingBannerEl: null as HTMLDivElement | null,
   smoothDist: -1,
   lastTickTime: 0,
 
@@ -761,6 +773,81 @@ const getSteeringWaypoint = (waypoints: WorldPoint[], lookaheadDist = 1.4): Worl
   return waypoints[waypoints.length - 1]
 }
 
+// Ponto mais próximo de p sobre a rota (polilinha)
+const projectOntoPath = (points: WorldPoint[], p: WorldPoint) => {
+  let best = {point: points[0] ?? p, segIndex: 0, dist: Infinity}
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i]
+    const b = points[i + 1]
+    const dx = b.x - a.x
+    const dz = b.z - a.z
+    const len2 = dx * dx + dz * dz
+    const t = len2 > 1e-6
+      ? Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.z - a.z) * dz) / len2))
+      : 0
+    const q = {x: a.x + dx * t, z: a.z + dz * t}
+    const d = Math.hypot(p.x - q.x, p.z - q.z)
+    if (d < best.dist) best = {point: q, segIndex: i, dist: d}
+  }
+  if (points.length === 1) best.dist = Math.hypot(p.x - points[0].x, p.z - points[0].z)
+  return best
+}
+
+const pathLength = (points: WorldPoint[]): number => {
+  let total = 0
+  for (let i = 0; i < points.length - 1; i++) {
+    total += Math.hypot(points[i + 1].x - points[i].x, points[i + 1].z - points[i].z)
+  }
+  return total
+}
+
+// -----------------------------------------------------------------------------
+// Estado do tracking (reality.trackingstatus)
+// -----------------------------------------------------------------------------
+
+const TRACKING_HINTS: Record<string, string> = {
+  INITIALIZING: 'A iniciar… mova o telemóvel lentamente',
+  RELOCALIZING: 'A recuperar a posição… aponte para uma zona já vista',
+  TOO_MUCH_MOTION: 'Mova o telemóvel mais devagar',
+  NOT_ENOUGH_TEXTURE: 'Aponte a câmara para o chão ou para zonas com mais detalhe',
+}
+
+const updateTrackingBanner = () => {
+  const el = state.trackingBannerEl
+  if (!el) return
+  if (state.trackingLimited) {
+    el.textContent = TRACKING_HINTS[state.trackingReason] ||
+      'Sinal de posição fraco — mova o telemóvel devagar'
+    el.style.display = 'block'
+  } else {
+    el.style.display = 'none'
+  }
+}
+
+const onTrackingStatus = (event: any) => {
+  const d = event?.data ?? event ?? {}
+  state.trackingLimited = String(d.status || '').toUpperCase() === 'LIMITED'
+  state.trackingReason = String(d.reason || '').toUpperCase()
+  updateTrackingBanner()
+}
+
+const removeTrackingListener = () => {
+  const w = state.trackingWorld
+  if (w?.events?.removeListener) {
+    w.events.removeListener(w.events.globalId, ecs.events.REALITY_TRACKING_STATUS, onTrackingStatus)
+  }
+  state.trackingWorld = null
+  state.trackingLimited = false
+  state.trackingReason = ''
+}
+
+const installTrackingListener = (world: any) => {
+  if (state.trackingWorld === world || !world?.events?.addListener) return
+  removeTrackingListener()
+  world.events.addListener(world.events.globalId, ecs.events.REALITY_TRACKING_STATUS, onTrackingStatus)
+  state.trackingWorld = world
+}
+
 // -----------------------------------------------------------------------------
 // Linha Amarela do Percurso no Minimapa 3D
 // -----------------------------------------------------------------------------
@@ -1276,7 +1363,22 @@ const createUI = () => {
   })
 
   compactDropdownWrap.append(dropLabel, state.selectEl)
-  topStack.append(topBar, compactDropdownWrap)
+  // Aviso de tracking limitado (escondido quando o tracking está normal)
+  state.trackingBannerEl = document.createElement('div')
+  state.trackingBannerEl.style.cssText = `
+    display: none;
+    max-width: 85%;
+    padding: 6px 12px;
+    border-radius: 12px;
+    background: rgba(234, 88, 12, 0.92);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+    text-align: center;
+  `
+  updateTrackingBanner()
+
+  topStack.append(topBar, compactDropdownWrap, state.trackingBannerEl)
   root.appendChild(topStack)
 
   // 3. Ticket Verde de Check-in ao chegar ao produto
@@ -1628,6 +1730,7 @@ const removeUI = () => {
   state.checkinProductEl = null
   state.checkinNextBtnEl = null
   state.userPinEl = null
+  state.trackingBannerEl = null
   state.checkinTimerBarEl = null
   state.checkinShownAt = 0
   state.checkinStopEid = 0
@@ -1727,9 +1830,9 @@ const renderMinimapPass = (
       if (!state.miniCamera) return
     }
 
-    let px = state.smoothPos.x
-    let py = state.smoothPos.y
-    let pz = state.smoothPos.z
+    let px = state.displayPos.x
+    let py = state.displayPos.y
+    let pz = state.displayPos.z
     let fx = state.smoothDir.x
     let fz = state.smoothDir.z
 
@@ -1838,7 +1941,7 @@ const installRendererHook = (world: any) => {
 
     if (state.mapObject) state.mapObject.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = false
-    if (state.arrowObject) state.arrowObject.visible = !state.exitReached
+    if (state.arrowObject) state.arrowObject.visible = !state.exitReached && !state.trackingLimited
     originalRender(renderScene, camera)
 
     state.renderingMinimap = true
@@ -1999,6 +2102,7 @@ ecs.registerComponent({
 
   remove: (world) => {
     removeKeyboard()
+    removeTrackingListener()
     restoreRenderer()
     disposeMinimapRouteVisual(world)
     removeUI()
@@ -2179,6 +2283,35 @@ ecs.registerComponent({
     const posAlpha = 1 - Math.exp(-smoothSpeed * dt)
     const rotAlpha = 1 - Math.exp(-(smoothSpeed * 1.25) * dt)
 
+    installTrackingListener(world)
+
+    // 4a. Filtro de saltos: a posição não pode andar mais depressa do que uma
+    // pessoa. Saltos de tracking (relocalização) são absorvidos a essa
+    // velocidade em vez de "teletransportar". Com teclas WASD (simulador) ou no
+    // arranque segue diretamente. Com tracking limitado, a posição congela.
+    const keyboardActive = !!(keys.w || keys.a || keys.s || keys.d ||
+      keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
+    const settlingNow = !state.smoothReady || now - state.smoothReadyAt < START_SETTLE_MS
+    if (settlingNow || keyboardActive) {
+      state.filtPos = {x: rawX, y: rawY, z: rawZ}
+    } else if (!state.trackingLimited) {
+      const jx = rawX - state.filtPos.x
+      const jz = rawZ - state.filtPos.z
+      const jd = Math.hypot(jx, jz)
+      const maxStep = MAX_WALK_SPEED * dt
+      if (jd > maxStep) {
+        state.filtPos.x += (jx / jd) * maxStep
+        state.filtPos.z += (jz / jd) * maxStep
+      } else {
+        state.filtPos.x = rawX
+        state.filtPos.z = rawZ
+      }
+      state.filtPos.y = rawY
+    }
+    const fltX = state.filtPos.x
+    const fltY = state.filtPos.y
+    const fltZ = state.filtPos.z
+
     if (!state.smoothReady) {
       state.smoothPos = {x: rawX, y: rawY, z: rawZ}
       state.smoothDir = {x: rawFx, z: rawFz}
@@ -2195,40 +2328,63 @@ ecs.registerComponent({
         targetPos.z - rawZ
       ) + initOffsetRad
       state.smoothReady = true
+      state.smoothReadyAt = now
     } else {
-      const moveDelta = Math.hypot(rawX - state.smoothPos.x, rawZ - state.smoothPos.z)
+      const moveDelta = Math.hypot(fltX - state.smoothPos.x, fltZ - state.smoothPos.z)
       if (moveDelta > POS_DEADZONE) {
-        state.smoothPos.x += (rawX - state.smoothPos.x) * posAlpha
-        state.smoothPos.z += (rawZ - state.smoothPos.z) * posAlpha
+        state.smoothPos.x += (fltX - state.smoothPos.x) * posAlpha
+        state.smoothPos.z += (fltZ - state.smoothPos.z) * posAlpha
       }
-      state.smoothPos.y += (rawY - state.smoothPos.y) * (posAlpha * 0.5)
+      state.smoothPos.y += (fltY - state.smoothPos.y) * (posAlpha * 0.5)
 
-      const nx = state.smoothDir.x + (rawFx - state.smoothDir.x) * rotAlpha
-      const nz = state.smoothDir.z + (rawFz - state.smoothDir.z) * rotAlpha
-      const nLen = Math.hypot(nx, nz)
-      if (nLen > 0.0001) {
-        state.smoothDir.x = nx / nLen
-        state.smoothDir.z = nz / nLen
+      // Suavização por ângulo (não por vetor): lerp entre vetores quase
+      // opostos quase não roda no início e demorava segundos a alinhar.
+      const curYaw = Math.atan2(state.smoothDir.x, state.smoothDir.z)
+      const rawYaw = Math.atan2(rawFx, rawFz)
+      const jump = Math.abs(normalizeAngle(rawYaw - curYaw))
+      // No arranque a pose real da câmara (XR/simulador) só chega após alguns
+      // frames; e um salto > 90° num frame não é uma rotação humana. Em ambos
+      // os casos alinha de imediato em vez de suavizar.
+      const settling = now - state.smoothReadyAt < START_SETTLE_MS
+      const newYaw = settling || jump > Math.PI / 2
+        ? rawYaw
+        : lerpAngle(curYaw, rawYaw, rotAlpha)
+      state.smoothDir.x = Math.sin(newYaw)
+      state.smoothDir.z = Math.cos(newYaw)
+      if (settling) {
+        state.smoothPos = {x: rawX, y: rawY, z: rawZ}
       }
     }
 
-    const camX = state.smoothPos.x
-    const camY = state.smoothPos.y
-    const camZ = state.smoothPos.z
     const fx = state.smoothDir.x
     const fz = state.smoothDir.z
 
-    // 5. Calcular caminho A* contornando os Bloqueios e paredes do mapa
+    // 4b. Aproximação suave à rota (como um GPS de carro "cola" à estrada):
+    // perto da rota, metade do desvio lateral é removido. Só afeta a posição
+    // usada para navegar, não a posição suavizada.
+    let camX = state.smoothPos.x
+    let camZ = state.smoothPos.z
+    const camY = state.smoothPos.y
+    let offRoute = Infinity
+    if (state.currentWaypoints.length >= 2) {
+      const proj = projectOntoPath(state.currentWaypoints, {x: camX, z: camZ})
+      offRoute = proj.dist
+      if (!keyboardActive && proj.dist < ROUTE_SNAP_RADIUS) {
+        camX += (proj.point.x - camX) * ROUTE_SNAP_STRENGTH
+        camZ += (proj.point.z - camZ) * ROUTE_SNAP_STRENGTH
+      }
+    }
+    state.displayPos = {x: camX, y: camY, z: camZ}
+
+    // 5. Calcular caminho A* contornando os Bloqueios e paredes do mapa.
+    // A rota é mantida estável: só é recalculada ao mudar de alvo, ao sair da
+    // rota, ou periodicamente.
     const stopKey = `${activeStop.key}_${targetPos.x.toFixed(2)}_${targetPos.z.toFixed(2)}`
-    const movedFromPathStart = Math.hypot(
-      camX - (state.currentWaypoints[0]?.x ?? camX),
-      camZ - (state.currentWaypoints[0]?.z ?? camZ)
-    )
 
     if (
       stopKey !== state.lastPathStopKey ||
       now - state.lastPathCalcTime > REPATH_INTERVAL_MS ||
-      movedFromPathStart > 0.4
+      offRoute > OFF_ROUTE_REPATH
     ) {
       state.lastPathStopKey = stopKey
       state.lastPathCalcTime = now
@@ -2239,9 +2395,16 @@ ecs.registerComponent({
         {x: targetPos.x, z: targetPos.z}
       )
       state.currentWaypoints = pathResult.points
-      state.currentRouteDistance = pathResult.distance
       state.routeVisualDirty = true
     }
+
+    // Parte da rota que falta percorrer, a partir da posição atual
+    let remainingPath: WorldPoint[] = state.currentWaypoints
+    if (state.currentWaypoints.length >= 2) {
+      const proj = projectOntoPath(state.currentWaypoints, {x: camX, z: camZ})
+      remainingPath = [{x: camX, z: camZ}, ...state.currentWaypoints.slice(proj.segIndex + 1)]
+    }
+    state.currentRouteDistance = pathLength(remainingPath)
 
     // Linha do minimapa ancorada à posição atual do utilizador: o primeiro
     // ponto do caminho é substituído pela posição em tempo real, para a linha
@@ -2253,12 +2416,11 @@ ecs.registerComponent({
     ) {
       state.routeVisualDirty = false
       state.routeVisualFrom = {x: camX, z: camZ}
-      const livePath: WorldPoint[] = [{x: camX, z: camZ}, ...state.currentWaypoints.slice(1)]
-      updateMinimapRouteVisual(world, livePath)
+      updateMinimapRouteVisual(world, remainingPath)
       if (!state.routeLineMesh) state.routeVisualDirty = true
     }
 
-    const nextTurnPoint = getSteeringWaypoint(state.currentWaypoints, 1.45)
+    const nextTurnPoint = getSteeringWaypoint(remainingPath, 1.45)
 
     // 6. Posicionar e rodar a seta 3D na direção do próximo ponto livre
     if (setaAR) {
