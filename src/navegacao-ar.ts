@@ -11,17 +11,19 @@ const TEST_TURN_SPEED = 0.035 // rad por frame (~2°)
 const START_SETTLE_MS = 1000 // no arranque segue a câmara sem suavização
 const MAP_SETTLE_MS = 1500 // espera do mapa carregado antes de construir a grelha (1x)
 const MAX_PIXEL_RATIO = 2 // resolução máxima de renderização (ecrãs de alta densidade)
+
+// Modo contagem de passos (pedestrian dead reckoning)
+const GRAVITY = 9.81
+const STEP_PEAK = 1.3 // m/s² acima da gravidade para contar um passo
+const STEP_REARM = 0.3 // m/s² acima da gravidade para "rearmar" o detetor
+const STEP_MIN_INTERVAL_MS = 280 // passos mais rápidos do que isto são ignorados
+const STEP_SMOOTHING = 0.25 // filtro passa-baixo da aceleração (0..1)
 const CHECKIN_AUTO_DISMISS_MS = 10000 // fecha o cartão de chegada após 10 s
 const CHECKIN_DISMISS_DISTANCE = 5 // ...ou quando o utilizador se afasta 5 m do alvo
 const POS_DEADZONE = 0.02
 const GRID_CELL_SIZE = 0.35
 const REPATH_INTERVAL_MS = 1500 // recálculo periódico da rota (a rota fica estável)
 const OFF_ROUTE_REPATH = 1.5 // m: fora da rota mais do que isto -> recalcula já
-const JUMP_DIST = 0.5 // m num só frame: descontinuidade de tracking (reset/relocalização)
-const JUMP_SPEED = 5 // m/s: ...e mais rápido do que uma pessoa se pode mover
-const JUMP_YAW = Math.PI / 4 // 45° num só frame: o rumo do tracking foi reposto
-const ROUTE_SNAP_RADIUS = 1.2 // m: só "puxa" para a rota se estiver perto dela
-const ROUTE_SNAP_STRENGTH = 0.5 // 0 = sem efeito, 1 = colado à rota
 
 type DirectionMode = 'arrived' | 'front' | 'right' | 'left' | 'back'
 
@@ -92,19 +94,26 @@ const state = {
   smoothArrowPos: {x: 0, y: 0, z: 0},
   smoothYaw: 0,
   smoothReadyAt: 0,
-  filtPos: {x: 0, y: 0, z: 0}, // posição no referencial do mapa (sem saltos)
-  // Correção aplicada ao tracking após resets: raw = Rot(fixYaw) * nav + fixT
-  fixYaw: 0,
-  fixTx: 0,
-  fixTz: 0,
-  lastRaw: null as null | {x: number, z: number, yaw: number},
-  lastNav: null as null | {x: number, z: number, yaw: number},
-  trackingResets: 0,
-  displayPos: {x: 0, y: 0, z: 0}, // posição final usada (suavizada + rota)
+  displayPos: {x: 0, y: 0, z: 0}, // posição usada pelo minimapa
   trackingLimited: false,
   trackingReason: '',
   trackingWorld: null as any,
   trackingBannerEl: null as HTMLDivElement | null,
+
+  // Modo contagem de passos
+  stepModeActive: false,
+  stepListening: false,
+  stepPermissionNeeded: false,
+  stepFiltered: GRAVITY,
+  stepArmed: true,
+  lastStepAt: 0,
+  pendingSteps: 0,
+  stepCount: 0,
+  pdrReady: false,
+  pdrPos: {x: 0, z: 0},
+  pdrLastCam: {x: 0, z: 0},
+  stepInfoEl: null as HTMLDivElement | null,
+  stepPermBtnEl: null as HTMLButtonElement | null,
   smoothDist: -1,
   lastTickTime: 0,
 
@@ -829,7 +838,7 @@ const TRACKING_HINTS: Record<string, string> = {
 const updateTrackingBanner = () => {
   const el = state.trackingBannerEl
   if (!el) return
-  if (state.trackingLimited) {
+  if (state.trackingLimited && !state.stepModeActive) {
     el.textContent = TRACKING_HINTS[state.trackingReason] ||
       'Sinal de posição fraco — mova o telemóvel devagar'
     el.style.display = 'block'
@@ -861,6 +870,94 @@ const installTrackingListener = (world: any) => {
   removeTrackingListener()
   world.events.addListener(world.events.globalId, ecs.events.REALITY_TRACKING_STATUS, onTrackingStatus)
   state.trackingWorld = world
+}
+
+// -----------------------------------------------------------------------------
+// Modo contagem de passos (sem posição do SLAM)
+// -----------------------------------------------------------------------------
+// A posição é estimada a partir dos passos detetados no acelerómetro: cada
+// passo move o utilizador `comprimentoPasso` metros na direção para onde a
+// câmara aponta. A rotação continua a vir da câmara (giroscópio/tracking).
+
+// Modo escolhido no editor (modoPassos), com override opcional pelo URL:
+// ?modo=passos liga, ?modo=slam desliga.
+const resolveStepMode = (schemaValue: boolean): boolean => {
+  try {
+    const m = new URLSearchParams(window.location.search).get('modo')?.toLowerCase()
+    if (m === 'passos' || m === 'steps') return true
+    if (m === 'slam') return false
+  } catch {
+    // ignora
+  }
+  return !!schemaValue
+}
+
+const onDeviceMotion = (e: DeviceMotionEvent) => {
+  const a = e.accelerationIncludingGravity
+  if (!a || a.x == null || a.y == null || a.z == null) return
+  const mag = Math.hypot(a.x, a.y, a.z)
+  state.stepFiltered += (mag - state.stepFiltered) * STEP_SMOOTHING
+  const f = state.stepFiltered
+  const t = performance.now()
+
+  if (!state.stepArmed && f < GRAVITY + STEP_REARM) {
+    state.stepArmed = true
+  } else if (state.stepArmed && f > GRAVITY + STEP_PEAK && t - state.lastStepAt > STEP_MIN_INTERVAL_MS) {
+    state.stepArmed = false
+    state.lastStepAt = t
+    state.pendingSteps += 1
+    state.stepCount += 1
+  }
+}
+
+const startStepListener = () => {
+  if (state.stepListening) return
+  window.addEventListener('devicemotion', onDeviceMotion)
+  state.stepListening = true
+  state.stepPermissionNeeded = false
+  updateStepUi()
+}
+
+const stopStepListener = () => {
+  if (state.stepListening) window.removeEventListener('devicemotion', onDeviceMotion)
+  state.stepListening = false
+}
+
+// iOS exige autorização explícita (num toque do utilizador) para os sensores
+const ensureStepSensors = () => {
+  if (state.stepListening) return
+  const DME: any = (window as any).DeviceMotionEvent
+  if (DME && typeof DME.requestPermission === 'function') {
+    state.stepPermissionNeeded = true
+    updateStepUi()
+    return
+  }
+  startStepListener()
+}
+
+const requestStepPermission = () => {
+  const DME: any = (window as any).DeviceMotionEvent
+  if (!DME?.requestPermission) {
+    startStepListener()
+    return
+  }
+  DME.requestPermission()
+    .then((res: string) => {
+      if (res === 'granted') startStepListener()
+      else console.warn('[navegacao-ar] sensores de movimento recusados')
+    })
+    .catch((err: any) => console.warn('[navegacao-ar] erro ao pedir sensores', err))
+}
+
+const updateStepUi = () => {
+  if (state.stepInfoEl) {
+    state.stepInfoEl.style.display = state.stepModeActive ? 'block' : 'none'
+    state.stepInfoEl.textContent = `Modo passos · ${state.stepCount} passos`
+  }
+  if (state.stepPermBtnEl) {
+    state.stepPermBtnEl.style.display =
+      state.stepModeActive && state.stepPermissionNeeded ? 'block' : 'none'
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -1393,7 +1490,42 @@ const createUI = () => {
   `
   updateTrackingBanner()
 
-  topStack.append(topBar, compactDropdownWrap, state.trackingBannerEl)
+  // Indicador do modo passos e botão de autorização dos sensores (iOS)
+  state.stepInfoEl = document.createElement('div')
+  state.stepInfoEl.style.cssText = `
+    display: none;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(16, 18, 22, 0.78);
+    color: #f5c518;
+    font-size: 11px;
+    font-weight: 700;
+  `
+  state.stepPermBtnEl = document.createElement('button')
+  state.stepPermBtnEl.type = 'button'
+  state.stepPermBtnEl.textContent = 'Ativar sensores de movimento'
+  state.stepPermBtnEl.style.cssText = `
+    display: none;
+    padding: 8px 14px;
+    border: 0;
+    border-radius: 999px;
+    background: #f5c518;
+    color: #111111;
+    font-size: 13px;
+    font-weight: 800;
+    pointer-events: auto;
+    cursor: pointer;
+  `
+  state.stepPermBtnEl.addEventListener('click', requestStepPermission)
+  updateStepUi()
+
+  topStack.append(
+    topBar,
+    compactDropdownWrap,
+    state.trackingBannerEl,
+    state.stepInfoEl,
+    state.stepPermBtnEl
+  )
   root.appendChild(topStack)
 
   // 3. Ticket Verde de Check-in ao chegar ao produto
@@ -1746,6 +1878,8 @@ const removeUI = () => {
   state.checkinNextBtnEl = null
   state.userPinEl = null
   state.trackingBannerEl = null
+  state.stepInfoEl = null
+  state.stepPermBtnEl = null
   state.checkinTimerBarEl = null
   state.checkinShownAt = 0
   state.checkinStopEid = 0
@@ -2091,6 +2225,8 @@ ecs.registerComponent({
     pulsarSeta: ecs.f32,
     distanciaVerde: ecs.f32,
     distanciaChegada: ecs.f32,
+    modoPassos: ecs.boolean,
+    comprimentoPasso: ecs.f32,
     alturaMinimap: ecs.f32,
     suavizacao: ecs.f32,
   },
@@ -2109,6 +2245,8 @@ ecs.registerComponent({
     pulsarSeta: 0.08,
     distanciaVerde: 4,
     distanciaChegada: 1.5,
+    modoPassos: false,
+    comprimentoPasso: 0.7,
     alturaMinimap: 12,
     suavizacao: 6,
   },
@@ -2124,12 +2262,6 @@ ecs.registerComponent({
     state.rawCamPos = null
     state.rawCamDir = null
     state.smoothReady = false
-    state.fixYaw = 0
-    state.fixTx = 0
-    state.fixTz = 0
-    state.lastRaw = null
-    state.lastNav = null
-    state.trackingResets = 0
     state.smoothDist = -1
     state.lastTickTime = performance.now()
     state.currentDirMode = ''
@@ -2144,6 +2276,11 @@ ecs.registerComponent({
     state.routeVisualFrom = {x: Infinity, z: Infinity}
     state.currentRouteDistance = 0
     state.hiddenBlockerObjects = []
+    state.pdrReady = false
+    state.pendingSteps = 0
+    state.stepCount = 0
+    state.stepArmed = true
+    state.stepFiltered = GRAVITY
     installKeyboard()
     createUI()
   },
@@ -2151,6 +2288,7 @@ ecs.registerComponent({
   remove: (world) => {
     removeKeyboard()
     removeTrackingListener()
+    stopStepListener()
     restoreRenderer()
     disposeMinimapRouteVisual(world)
     removeUI()
@@ -2181,6 +2319,8 @@ ecs.registerComponent({
       pulsarSeta,
       distanciaVerde,
       distanciaChegada,
+      modoPassos,
+      comprimentoPasso,
       alturaMinimap,
       suavizacao,
     } = component.schema
@@ -2312,7 +2452,6 @@ ecs.registerComponent({
     let rawZ = 0
     let rawFx = 0
     let rawFz = -1
-    let rawHoriz = 0
 
     const activeThreeCam = world.three?.activeCamera
     if (activeThreeCam) {
@@ -2327,7 +2466,6 @@ ecs.registerComponent({
       rawZ = state.rawCamPos.z
 
       const dirLen = Math.hypot(state.rawCamDir.x, state.rawCamDir.z)
-      rawHoriz = dirLen
       if (dirLen > 0.0001) {
         rawFx = state.rawCamDir.x / dirLen
         rawFz = state.rawCamDir.z / dirLen
@@ -2347,76 +2485,55 @@ ecs.registerComponent({
 
     installTrackingListener(world)
 
-    // 4a. Continuidade após resets de tracking. Quando o tracking do telemóvel
-    // perde a posição, reinicia (normalmente de volta ao ponto de partida) ou
-    // relocaliza no sítio errado: a câmara "salta" num único frame. Um salto
-    // assim não é movimento real, por isso o utilizador fica onde estava e a
-    // diferença passa a ser compensada (posição e rumo) daí em diante.
-    const keyboardActive = !!(keys.w || keys.a || keys.s || keys.d ||
-      keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright ||
-      keys.q || keys.e)
-    const settlingNow = !state.smoothReady || now - state.smoothReadyAt < START_SETTLE_MS
-    // O rumo só é fiável se a câmara não estiver a apontar a direito para
-    // baixo/cima (aí a projeção horizontal fica instável).
-    const yawReliable = rawHoriz > 0.5
-    const rawYaw = Math.atan2(rawFx, rawFz)
+    // Posição real da câmara (referencial do tracking): é onde a seta AR é
+    // desenhada, independentemente do modo.
+    const camRealX = rawX
+    const camRealZ = rawZ
 
-    if (state.lastRaw && state.lastNav && !settlingNow && !keyboardActive) {
-      const jd = Math.hypot(rawX - state.lastRaw.x, rawZ - state.lastRaw.z)
-      const yawJump = yawReliable
-        ? Math.abs(normalizeAngle(rawYaw - state.lastRaw.yaw))
-        : 0
-      const posJump = jd > JUMP_DIST && jd / dt > JUMP_SPEED
-      if (posJump || yawJump > JUMP_YAW) {
-        if (yawReliable) state.fixYaw = normalizeAngle(rawYaw - state.lastNav.yaw)
-        const c = Math.cos(state.fixYaw)
-        const sn = Math.sin(state.fixYaw)
-        state.fixTx = rawX - (state.lastNav.x * c + state.lastNav.z * sn)
-        state.fixTz = rawZ - (state.lastNav.z * c - state.lastNav.x * sn)
-        state.trackingResets += 1
-        console.log('[navegacao-ar] tracking reset compensado', {
-          n: state.trackingResets,
-          salto: jd.toFixed(2),
-          rumo: ((yawJump * 180) / Math.PI).toFixed(0),
-        })
+    // 4a. Modo passos: a posição de navegação vem dos passos contados, não do
+    // SLAM. O rumo continua a ser o da câmara.
+    const stepMode = resolveStepMode(modoPassos)
+    if (stepMode !== state.stepModeActive) {
+      state.stepModeActive = stepMode
+      state.pdrReady = false
+      console.log('[navegacao-ar] modo de posição:', stepMode ? 'passos' : 'SLAM')
+      if (stepMode) ensureStepSensors()
+      else stopStepListener()
+      updateTrackingBanner()
+      updateStepUi()
+    }
+    if (stepMode) {
+      if (!state.pdrReady) {
+        // Começa na posição atual da câmara (ponto de partida do editor)
+        state.pdrPos = {x: rawX, z: rawZ}
+        state.pdrLastCam = {x: rawX, z: rawZ}
+        state.pendingSteps = 0
+        state.pdrReady = true
       }
+      // Simulador: as teclas WASD movem a câmara; esse movimento é aplicado
+      // diretamente, para se poder testar sem acelerómetro.
+      const keyMove = !!(keys.w || keys.a || keys.s || keys.d ||
+        keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
+      if (keyMove) {
+        state.pdrPos.x += rawX - state.pdrLastCam.x
+        state.pdrPos.z += rawZ - state.pdrLastCam.z
+      }
+      state.pdrLastCam = {x: rawX, z: rawZ}
+
+      if (state.pendingSteps > 0) {
+        const stepLen = Math.max(0.3, comprimentoPasso || 0.7)
+        state.pdrPos.x += rawFx * stepLen * state.pendingSteps
+        state.pdrPos.z += rawFz * stepLen * state.pendingSteps
+        state.pendingSteps = 0
+        updateStepUi()
+      }
+      rawX = state.pdrPos.x
+      rawZ = state.pdrPos.z
     }
 
-    // raw (tracking) -> nav (referencial do mapa): nav = Rot(-fixYaw) * (raw - fixT)
-    const fixC = Math.cos(state.fixYaw)
-    const fixS = Math.sin(state.fixYaw)
-    const relX = rawX - state.fixTx
-    const relZ = rawZ - state.fixTz
-    const navX = relX * fixC - relZ * fixS
-    const navZ = relZ * fixC + relX * fixS
-    const navYaw = rawYaw - state.fixYaw
-
-    state.lastRaw = yawReliable || !state.lastRaw
-      ? {x: rawX, z: rawZ, yaw: rawYaw}
-      : {x: rawX, z: rawZ, yaw: state.lastRaw.yaw}
-    state.lastNav = yawReliable || !state.lastNav
-      ? {x: navX, z: navZ, yaw: navYaw}
-      : {x: navX, z: navZ, yaw: state.lastNav.yaw}
-
-    // A seta AR é desenhada pela câmara real, no referencial do tracking
-    const arRawX = rawX
-    const arRawZ = rawZ
-    rawX = navX
-    rawZ = navZ
-    if (yawReliable) {
-      rawFx = Math.sin(navYaw)
-      rawFz = Math.cos(navYaw)
-    } else {
-      // Rumo pouco fiável: roda a direção bruta com a correção atual
-      const fxN = rawFx * fixC - rawFz * fixS
-      const fzN = rawFz * fixC + rawFx * fixS
-      rawFx = fxN
-      rawFz = fzN
-    }
-    state.filtPos = {x: rawX, y: rawY, z: rawZ}
-    const fltX = state.filtPos.x
-    const fltY = state.filtPos.y
-    const fltZ = state.filtPos.z
+    const fltX = rawX
+    const fltY = rawY
+    const fltZ = rawZ
 
     if (!state.smoothReady) {
       state.smoothPos = {x: rawX, y: rawY, z: rawZ}
@@ -2465,21 +2582,12 @@ ecs.registerComponent({
     const fx = state.smoothDir.x
     const fz = state.smoothDir.z
 
-    // 4b. Aproximação suave à rota (como um GPS de carro "cola" à estrada):
-    // perto da rota, metade do desvio lateral é removido. Só afeta a posição
-    // usada para navegar, não a posição suavizada.
-    let camX = state.smoothPos.x
-    let camZ = state.smoothPos.z
+    const camX = state.smoothPos.x
     const camY = state.smoothPos.y
-    let offRoute = Infinity
-    if (state.currentWaypoints.length >= 2) {
-      const proj = projectOntoPath(state.currentWaypoints, {x: camX, z: camZ})
-      offRoute = proj.dist
-      if (!keyboardActive && proj.dist < ROUTE_SNAP_RADIUS) {
-        camX += (proj.point.x - camX) * ROUTE_SNAP_STRENGTH
-        camZ += (proj.point.z - camZ) * ROUTE_SNAP_STRENGTH
-      }
-    }
+    const camZ = state.smoothPos.z
+    const offRoute = state.currentWaypoints.length >= 2
+      ? projectOntoPath(state.currentWaypoints, {x: camX, z: camZ}).dist
+      : Infinity
     state.displayPos = {x: camX, y: camY, z: camZ}
 
     // 5. Calcular caminho A* contornando os Bloqueios e paredes do mapa.
@@ -2536,13 +2644,9 @@ ecs.registerComponent({
       // Ancorada à posição REAL da câmara (sem atraso), para nunca ficar para
       // trás ao andar depressa. A suavização mantém-se apenas na direção do
       // olhar (smoothDir) e na altura, o que evita tremer ao rodar o telemóvel.
-      // A direção (referencial do mapa) é convertida para o referencial do
-      // tracking, onde a câmara real desenha a seta.
-      const arFx = fx * fixC + fz * fixS
-      const arFz = fz * fixC - fx * fixS
-      state.smoothArrowPos.x = arRawX + arFx * distFront
+      state.smoothArrowPos.x = camRealX + fx * distFront
       state.smoothArrowPos.y += (camY + yOffset - state.smoothArrowPos.y) * posAlpha
-      state.smoothArrowPos.z = arRawZ + arFz * distFront
+      state.smoothArrowPos.z = camRealZ + fz * distFront
 
 
       // A direção é medida a partir da câmara (origem do caminho A*), não da
@@ -2564,7 +2668,7 @@ ecs.registerComponent({
       // direção legível mesmo quando a seta é vista de trás.
       const pulseAmp = pulsarSeta ?? 0.08
       const pulse = pulseAmp > 0 ? Math.sin((now / 1000) * Math.PI * 2 * 0.9) * pulseAmp : 0
-      const arYaw = state.smoothYaw + state.fixYaw
+      const arYaw = state.smoothYaw
       ecs.Position.set(world, setaAR, {
         x: state.smoothArrowPos.x + Math.sin(arYaw) * pulse,
         y: state.smoothArrowPos.y,

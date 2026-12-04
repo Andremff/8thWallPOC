@@ -37,7 +37,7 @@
           "headset": "disabled",
           "phone": "AR",
           "world": {
-            "scale": "absolute"
+            "scale": "responsive"
           }
         }
       },
@@ -336,7 +336,9 @@
             },
             "inclinacaoSeta": 18,
             "distanciaSeta": 1.8,
-            "suavizacao": 4
+            "suavizacao": 4,
+            "modoPassos": true,
+            "pulsarSeta": 0
           }
         }
       },
