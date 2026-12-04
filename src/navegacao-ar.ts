@@ -160,6 +160,7 @@ const state = {
   trailActive: false,
   trailFailed: false,
   trailLogged: false,
+  trailDebugAt: 0,
   blockersGroupEntity: 0 as any,
   minimapHeight: 12,
 
@@ -312,6 +313,13 @@ const setArrowGreen = (arrowObj: any, green: boolean) => {
 
 const TRAIL_POOL_MAX = 20
 const TRAIL_END_MARGIN = 0.3 // m: não desenha setas por cima do destino
+const TRAIL_DEBUG = (() => {
+  try {
+    return new URLSearchParams(window.location.search).get('debug') === '1'
+  } catch {
+    return false
+  }
+})()
 
 const objectHasMesh = (obj: any) => {
   let found = false
@@ -348,7 +356,8 @@ const ensureArrowTrail = (world: any, count: number): boolean => {
     const c = buildArrowCopy(src)
     if (!c) return false
     c.visible = false
-    scene.add(c)
+    // Mesmo "pai" da seta original, para partilharem o mesmo referencial
+    ;(src.parent || scene).add(c)
     state.trailArrows.push(c)
   }
   if (!state.trailLogged) {
@@ -460,6 +469,11 @@ const updateArrowTrail = (world: any, path: WorldPoint[], o: TrailOptions): bool
       o.y,
       pt.z + o.offZ + Math.cos(yaw) * pulse
     )
+    // As coordenadas acima são do mundo; converte para o referencial do pai
+    if (arrow.parent && arrow.parent !== world.three?.scene) {
+      arrow.parent.updateMatrixWorld?.()
+      arrow.parent.worldToLocal?.(arrow.position)
+    }
     const sy = Math.sin(yaw / 2)
     const cy = Math.cos(yaw / 2)
     arrow.quaternion.set(cy * sx, sy * cx, -sy * sx, cy * cx)
@@ -470,6 +484,21 @@ const updateArrowTrail = (world: any, path: WorldPoint[], o: TrailOptions): bool
   }
   for (let i = shown; i < state.trailArrows.length; i++) state.trailArrows[i].visible = false
   state.trailShown = shown
+
+  // ?debug=1: posição da 1.ª seta em relação à câmara, a cada 2 s
+  if (TRAIL_DEBUG && shown > 0 && o.now - state.trailDebugAt > 2000) {
+    state.trailDebugAt = o.now
+    const cam = world.three?.activeCamera
+    const a0 = state.trailArrows[0]
+    if (cam?.getWorldPosition && a0?.getWorldPosition) {
+      const cp = cam.getWorldPosition(cam.position.clone())
+      const ap = a0.getWorldPosition(a0.position.clone())
+      console.log('[navegacao-ar] rasto:', shown, 'setas; 1.ª seta a',
+        Math.hypot(ap.x - cp.x, ap.z - cp.z).toFixed(2), 'm, altura',
+        (ap.y - cp.y).toFixed(2), 'm; rota', L.toFixed(1), 'm; pai',
+        a0.parent?.type || '?', a0.parent === world.three?.scene ? '(cena)' : '(grupo)')
+    }
+  }
   return true
 }
 
@@ -2465,9 +2494,9 @@ ecs.registerComponent({
     setasMax: 10,
     setasMin: 2,
     espacamentoSetas: 0.8,
-    inicioRasto: 1.0,
+    inicioRasto: 1.5,
     distanciaSetasMax: 20,
-    alturaRasto: -0.5,
+    alturaRasto: -0.3,
     distanciaVerde: 4,
     distanciaChegada: 1.5,
     modoPassos: false,
@@ -2935,11 +2964,11 @@ ecs.registerComponent({
         : [{x: camX, z: camZ}, {x: targetPos.x, z: targetPos.z}]
       trailDrawn = updateArrowTrail(world, trailPath, {
         count,
-        start: inicioRasto ?? 1.0,
+        start: inicioRasto ?? 1.5,
         spacing: espacamentoSetas || 0.8,
         offX,
         offZ,
-        y: camY + (alturaRasto ?? -0.5),
+        y: camY + (alturaRasto ?? -0.3),
         pitchRad: (-(inclinacaoSeta ?? 35) * Math.PI) / 180,
         yawOffset: ((offsetRotacaoSeta || 0) * Math.PI) / 180,
         pulseAmp: pulsarSeta ?? 0.08,
