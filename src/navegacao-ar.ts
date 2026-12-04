@@ -153,6 +153,12 @@ const state = {
   mapObject: null as any,
   arrowEntity: 0 as any,
   arrowObject: null as any,
+  // Rasto de setas (cópias do modelo da seta ao longo do percurso)
+  trailSource: null as any,
+  trailArrows: [] as any[],
+  trailShown: 0,
+  trailActive: false,
+  trailFailed: false,
   blockersGroupEntity: 0 as any,
   minimapHeight: 12,
 
@@ -293,6 +299,166 @@ const setArrowGreen = (arrowObj: any, green: boolean) => {
       if (m.emissive) m.emissive.setHex(green ? ARROW_GREEN_EMISSIVE : m.userData.navOrigEmissive)
     })
   })
+}
+
+// -----------------------------------------------------------------------------
+// Rasto de setas AR ao longo do percurso
+// -----------------------------------------------------------------------------
+// Em vez de uma única seta à frente da câmara, são desenhadas várias cópias do
+// modelo da seta ao longo do caminho A*. As setas ficam paradas no mundo (a
+// distância é medida a partir do destino), por isso o utilizador "passa" por
+// elas ao andar. O número de setas diminui à medida que se aproxima do alvo.
+
+const TRAIL_POOL_MAX = 20
+const TRAIL_MIN_AHEAD = 0.9 // m: setas mais perto do utilizador não aparecem
+
+const objectHasMesh = (obj: any) => {
+  let found = false
+  obj?.traverse?.((o: any) => {
+    if (o.isMesh) found = true
+  })
+  return found
+}
+
+const disposeArrowTrail = () => {
+  for (const a of state.trailArrows) a?.parent?.remove?.(a)
+  state.trailArrows = []
+  state.trailSource = null
+  state.trailShown = 0
+  state.trailActive = false
+}
+
+const hideArrowTrail = () => {
+  for (const a of state.trailArrows) a.visible = false
+  state.trailShown = 0
+}
+
+// Cria (uma vez) as cópias da seta, quando o modelo GLB já estiver carregado
+const ensureArrowTrail = (world: any, count: number): boolean => {
+  const src = state.arrowObject
+  const scene = world.three?.scene
+  if (!src || !scene || !objectHasMesh(src)) return false
+  if (state.trailSource !== src) {
+    disposeArrowTrail()
+    state.trailSource = src
+  }
+  const wanted = Math.min(TRAIL_POOL_MAX, Math.max(1, count))
+  while (state.trailArrows.length < wanted) {
+    const c = buildArrowCopy(src)
+    if (!c) return false
+    c.visible = false
+    scene.add(c)
+    state.trailArrows.push(c)
+  }
+  return true
+}
+
+// Cópia "limpa" da seta: só as malhas (geometria e materiais partilhados),
+// sem os dados internos do 8th Wall que o objeto da entidade transporta.
+// (Object3D.clone() copiaria userData/filhos da entidade e pode falhar ou
+// confundir a sincronização da cena do motor.)
+const buildArrowCopy = (src: any): any => {
+  let firstMesh: any = null
+  src.traverse((o: any) => {
+    if (!firstMesh && o.isMesh) firstMesh = o
+  })
+  if (!firstMesh) return null
+  const MeshCtor = firstMesh.constructor
+  const Object3DCtor = Object.getPrototypeOf(MeshCtor.prototype)?.constructor
+  if (typeof Object3DCtor !== 'function') return null
+
+  src.updateMatrixWorld?.(true)
+  const invSrc = src.matrixWorld.clone().invert()
+  const srcScale = src.scale.clone()
+
+  const root = new Object3DCtor()
+  root.name = 'nav-trail-arrow'
+  src.traverse((o: any) => {
+    if (!o.isMesh || !o.geometry || !o.material) return
+    const m = new MeshCtor(o.geometry, o.material)
+    // Transformação relativa à raiz da seta, sem a escala da raiz (aplicada
+    // depois em root.scale)
+    m.matrixAutoUpdate = false
+    m.matrix.copy(invSrc).multiply(o.matrixWorld)
+    m.matrix.decompose(m.position, m.quaternion, m.scale)
+    m.matrix.compose(m.position, m.quaternion, m.scale)
+    m.frustumCulled = false
+    root.add(m)
+  })
+  root.scale.copy(srcScale)
+  return root
+}
+
+// Ponto à distância t (m) ao longo de uma polilinha
+const samplePath = (pts: WorldPoint[], t: number): WorldPoint => {
+  let acc = 0
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1]
+    const b = pts[i]
+    const len = Math.hypot(b.x - a.x, b.z - a.z)
+    if (len > 0 && acc + len >= t) {
+      const f = Math.max(0, (t - acc) / len)
+      return {x: a.x + (b.x - a.x) * f, z: a.z + (b.z - a.z) * f}
+    }
+    acc += len
+  }
+  return pts[pts.length - 1]
+}
+
+type TrailOptions = {
+  count: number
+  spacing: number
+  offX: number // conversão referencial de navegação -> referencial do tracking
+  offZ: number
+  y: number
+  pitchRad: number
+  yawOffset: number
+  pulseAmp: number
+  now: number
+  green: boolean
+}
+
+// Devolve false se o modelo ainda não estiver pronto (usa-se a seta única)
+const updateArrowTrail = (world: any, path: WorldPoint[], o: TrailOptions): boolean => {
+  if (!ensureArrowTrail(world, o.count)) return false
+  const src = state.trailSource
+  const L = path.length >= 2 ? pathLength(path) : 0
+  const spacing = Math.max(0.4, o.spacing)
+  const sx = Math.sin(o.pitchRad / 2)
+  const cx = Math.cos(o.pitchRad / 2)
+
+  let shown = 0
+  // k = número de "espaçamentos" a partir do destino; começa pela seta mais
+  // próxima do utilizador e avança em direção ao alvo.
+  const kStart = Math.floor((L - TRAIL_MIN_AHEAD) / spacing)
+  for (let k = kStart; k >= 1 && shown < o.count && shown < state.trailArrows.length; k--) {
+    const t = L - k * spacing
+    const pt = samplePath(path, t)
+    const a = samplePath(path, Math.max(0, t - 0.35))
+    const b = samplePath(path, Math.min(L, t + 0.35))
+    const yaw = Math.atan2(b.x - a.x, b.z - a.z) + o.yawOffset
+
+    // Onda que percorre o rasto em direção ao destino
+    const phase = (o.now / 1000) * Math.PI * 2 * 0.9 - shown * 0.9
+    const pulse = o.pulseAmp > 0 ? Math.sin(phase) * o.pulseAmp : 0
+
+    const arrow = state.trailArrows[shown]
+    arrow.position.set(
+      pt.x + o.offX + Math.sin(yaw) * pulse,
+      o.y,
+      pt.z + o.offZ + Math.cos(yaw) * pulse
+    )
+    const sy = Math.sin(yaw / 2)
+    const cy = Math.cos(yaw / 2)
+    arrow.quaternion.set(cy * sx, sy * cx, -sy * sx, cy * cx)
+    if (src?.scale) arrow.scale.copy(src.scale)
+    arrow.visible = !state.exitReached
+    setArrowGreen(arrow, o.green)
+    shown++
+  }
+  for (let i = shown; i < state.trailArrows.length; i++) state.trailArrows[i].visible = false
+  state.trailShown = shown
+  return true
 }
 
 // -----------------------------------------------------------------------------
@@ -2043,6 +2209,7 @@ const renderMinimapPass = (
 
     if (state.mapObject) state.mapObject.visible = true
     if (state.arrowObject) state.arrowObject.visible = false
+    for (const a of state.trailArrows) a.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = state.currentWaypoints.length >= 2
 
     scene.background = null
@@ -2078,7 +2245,10 @@ const renderMinimapPass = (
 
     if (state.mapObject) state.mapObject.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = false
-    if (state.arrowObject) state.arrowObject.visible = true
+    if (state.arrowObject) state.arrowObject.visible = !state.exitReached && !state.trailActive
+    state.trailArrows.forEach((a, i) => {
+      a.visible = i < state.trailShown && !state.exitReached
+    })
   }
 }
 
@@ -2144,7 +2314,7 @@ const installRendererHook = (world: any) => {
 
     if (state.mapObject) state.mapObject.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = false
-    if (state.arrowObject) state.arrowObject.visible = !state.exitReached
+    if (state.arrowObject) state.arrowObject.visible = !state.exitReached && !state.trailActive
     originalRender(renderScene, camera)
 
     state.renderingMinimap = true
@@ -2251,6 +2421,12 @@ ecs.registerComponent({
     offsetRotacaoSeta: ecs.f32,
     inclinacaoSeta: ecs.f32,
     pulsarSeta: ecs.f32,
+    rastoSetas: ecs.boolean,
+    setasMax: ecs.f32,
+    setasMin: ecs.f32,
+    espacamentoSetas: ecs.f32,
+    distanciaSetasMax: ecs.f32,
+    alturaRasto: ecs.f32,
     distanciaVerde: ecs.f32,
     distanciaChegada: ecs.f32,
     modoPassos: ecs.boolean,
@@ -2272,6 +2448,12 @@ ecs.registerComponent({
     offsetRotacaoSeta: 0,
     inclinacaoSeta: 35,
     pulsarSeta: 0.08,
+    rastoSetas: true,
+    setasMax: 10,
+    setasMin: 2,
+    espacamentoSetas: 1.2,
+    distanciaSetasMax: 20,
+    alturaRasto: -0.5,
     distanciaVerde: 4,
     distanciaChegada: 1.5,
     modoPassos: false,
@@ -2339,6 +2521,7 @@ ecs.registerComponent({
     removeKeyboard()
     removeTrackingListener()
     stopStepListener()
+    disposeArrowTrail()
     restoreRenderer()
     disposeMinimapRouteVisual(world)
     removeUI()
@@ -2367,6 +2550,12 @@ ecs.registerComponent({
       offsetRotacaoSeta,
       inclinacaoSeta,
       pulsarSeta,
+      rastoSetas,
+      setasMax,
+      setasMin,
+      espacamentoSetas,
+      distanciaSetasMax,
+      alturaRasto,
       distanciaVerde,
       distanciaChegada,
       modoPassos,
@@ -2707,6 +2896,48 @@ ecs.registerComponent({
     }
 
     const nextTurnPoint = getSteeringWaypoint(remainingPath, 1.45)
+
+    // Rasto de setas ao longo do percurso. A posição de navegação pode estar
+    // deslocada do referencial do tracking (alinhamento ao ponto de partida /
+    // modo passos), por isso os pontos da rota são convertidos de volta.
+    let trailDrawn = false
+    if (setaAR && rastoSetas !== false && !state.trailFailed) { try {
+      const routeLeft = state.currentRouteDistance > 0
+        ? state.currentRouteDistance
+        : Math.hypot(targetPos.x - camX, targetPos.z - camZ)
+      const greenAt = distanciaVerde ?? 4
+      const nMax = Math.max(1, Math.round(setasMax || 10))
+      const nMin = Math.max(1, Math.min(nMax, Math.round(setasMin || 2)))
+      const farAt = Math.max(greenAt + 1, distanciaSetasMax || 20)
+      const f = Math.min(1, Math.max(0, (routeLeft - greenAt) / (farAt - greenAt)))
+      const count = Math.round(nMin + (nMax - nMin) * f)
+      const offX = stepMode ? camRealX - camX : -state.startOffset.x
+      const offZ = stepMode ? camRealZ - camZ : -state.startOffset.z
+      const trailPath = remainingPath.length >= 2
+        ? remainingPath
+        : [{x: camX, z: camZ}, {x: targetPos.x, z: targetPos.z}]
+      trailDrawn = updateArrowTrail(world, trailPath, {
+        count,
+        spacing: espacamentoSetas || 1.2,
+        offX,
+        offZ,
+        y: camY + (alturaRasto ?? -0.5),
+        pitchRad: (-(inclinacaoSeta ?? 35) * Math.PI) / 180,
+        yawOffset: ((offsetRotacaoSeta || 0) * Math.PI) / 180,
+        pulseAmp: pulsarSeta ?? 0.08,
+        now,
+        green: routeLeft <= greenAt,
+      })
+    } catch (err) {
+      // Uma falha no rasto nunca deve parar a experiência: volta à seta única
+      console.error('[navegacao-ar] rasto de setas desativado devido a erro:', err)
+      state.trailFailed = true
+      trailDrawn = false
+      try { disposeArrowTrail() } catch { /* ignora */ }
+    } } else if (state.trailArrows.length) {
+      hideArrowTrail()
+    }
+    state.trailActive = trailDrawn
 
     // 6. Posicionar e rodar a seta 3D na direção do próximo ponto livre
     if (setaAR) {

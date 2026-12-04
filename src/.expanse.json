@@ -334,11 +334,12 @@
               "type": "entity",
               "id": "ba658889-66c9-41fc-aabc-c10488bcd2c8"
             },
-            "inclinacaoSeta": 18,
+            "inclinacaoSeta": 10,
             "distanciaSeta": 1.8,
             "suavizacao": 4,
             "modoPassos": true,
-            "pulsarSeta": 0
+            "pulsarSeta": 0,
+            "rastoSetas": true
           }
         }
       },
