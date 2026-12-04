@@ -10,6 +10,8 @@ const TEST_SPEED = 0.08
 const TEST_TURN_SPEED = 0.035 // rad por frame (~2°)
 const START_SETTLE_MS = 1000 // no arranque segue a câmara sem suavização
 const MAP_SETTLE_MS = 1500 // espera do mapa carregado antes de construir a grelha (1x)
+const PITCH_LIMIT_DOWN = (70 * Math.PI) / 180 // seta segue o telemóvel até 70° para baixo
+const PITCH_LIMIT_UP = (20 * Math.PI) / 180 // ...e até 20° para cima
 const MAX_PIXEL_RATIO = 2 // resolução máxima de renderização (ecrãs de alta densidade)
 
 // Modo contagem de passos (pedestrian dead reckoning)
@@ -92,6 +94,7 @@ const state = {
   smoothPos: {x: 0, y: 0, z: 0},
   smoothDir: {x: 0, z: -1},
   smoothArrowPos: {x: 0, y: 0, z: 0},
+  smoothPitch: 0, // inclinação (para cima/baixo) suavizada da câmara, em rad
   smoothYaw: 0,
   smoothReadyAt: 0,
   displayPos: {x: 0, y: 0, z: 0}, // posição usada pelo minimapa
@@ -2503,6 +2506,7 @@ ecs.registerComponent({
     let rawZ = 0
     let rawFx = 0
     let rawFz = -1
+    let rawPitch = 0 // < 0 = telemóvel apontado para baixo
 
     const activeThreeCam = world.three?.activeCamera
     if (activeThreeCam) {
@@ -2521,6 +2525,7 @@ ecs.registerComponent({
         rawFx = state.rawCamDir.x / dirLen
         rawFz = state.rawCamDir.z / dirLen
       }
+      rawPitch = Math.atan2(state.rawCamDir.y, dirLen)
     } else {
       const ecsPos = ecs.math.vec3.zero()
       world.transform.getWorldPosition(camara, ecsPos)
@@ -2716,9 +2721,17 @@ ecs.registerComponent({
       // Ancorada à posição REAL da câmara (sem atraso), para nunca ficar para
       // trás ao andar depressa. A suavização mantém-se apenas na direção do
       // olhar (smoothDir) e na altura, o que evita tremer ao rodar o telemóvel.
-      state.smoothArrowPos.x = camRealX + fx * distFront
-      state.smoothArrowPos.y += (camY + yOffset - state.smoothArrowPos.y) * posAlpha
-      state.smoothArrowPos.z = camRealZ + fz * distFront
+      // A seta acompanha a inclinação do telemóvel: com o telemóvel apontado
+      // para baixo, desce e aproxima-se, ficando sempre no campo de visão
+      // (antes ficava à altura dos olhos e saía por cima do ecrã).
+      const pitchClamped = Math.max(-PITCH_LIMIT_DOWN, Math.min(PITCH_LIMIT_UP, rawPitch))
+      state.smoothPitch += (pitchClamped - state.smoothPitch) * rotAlpha
+      const horizDist = distFront * Math.cos(state.smoothPitch)
+      const vertDist = distFront * Math.sin(state.smoothPitch)
+
+      state.smoothArrowPos.x = camRealX + fx * horizDist
+      state.smoothArrowPos.y += (camY + vertDist + yOffset - state.smoothArrowPos.y) * posAlpha
+      state.smoothArrowPos.z = camRealZ + fz * horizDist
 
 
       // A direção é medida a partir da câmara (origem do caminho A*), não da
