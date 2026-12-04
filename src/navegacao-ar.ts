@@ -14,10 +14,10 @@ const MAX_PIXEL_RATIO = 2 // resolução máxima de renderização (ecrãs de al
 
 // Modo contagem de passos (pedestrian dead reckoning)
 const GRAVITY = 9.81
-const STEP_PEAK = 1.3 // m/s² acima da gravidade para contar um passo
-const STEP_REARM = 0.3 // m/s² acima da gravidade para "rearmar" o detetor
-const STEP_MIN_INTERVAL_MS = 280 // passos mais rápidos do que isto são ignorados
-const STEP_SMOOTHING = 0.25 // filtro passa-baixo da aceleração (0..1)
+const STEP_MIN_INTERVAL_MS = 300 // passos mais rápidos do que isto são ignorados
+const STEP_SMOOTHING = 0.35 // filtro passa-baixo da aceleração vertical (0..1)
+const GRAVITY_TRACKING = 0.05 // rapidez com que a direção da gravidade é estimada
+const START_LOCK_MAX_MS = 8000 // máximo à espera do tracking "normal" no arranque
 const CHECKIN_AUTO_DISMISS_MS = 10000 // fecha o cartão de chegada após 10 s
 const CHECKIN_DISMISS_DISTANCE = 5 // ...ou quando o utilizador se afasta 5 m do alvo
 const POS_DEADZONE = 0.02
@@ -104,8 +104,10 @@ const state = {
   stepModeActive: false,
   stepListening: false,
   stepPermissionNeeded: false,
-  stepFiltered: GRAVITY,
+  stepFiltered: 0, // aceleração vertical filtrada (sem gravidade)
   stepArmed: true,
+  stepThreshold: 0.6, // m/s² (sensibilidadePasso)
+  gravEst: null as null | {x: number, y: number, z: number},
   lastStepAt: 0,
   pendingSteps: 0,
   stepCount: 0,
@@ -113,6 +115,13 @@ const state = {
   pdrPos: {x: 0, z: 0},
   pdrLastCam: {x: 0, z: 0},
   stepInfoEl: null as HTMLDivElement | null,
+
+  // Ponto de partida (posição da câmara no editor)
+  startPos: null as null | {x: number, z: number},
+  startOffset: {x: 0, z: 0},
+  startLocked: false,
+  startTickAt: 0,
+  trackingEverNormal: false,
   stepPermBtnEl: null as HTMLButtonElement | null,
   smoothDist: -1,
   lastTickTime: 0,
@@ -851,6 +860,7 @@ const onTrackingStatus = (event: any) => {
   const d = event?.data ?? event ?? {}
   console.log('[navegacao-ar] trackingstatus', d?.status, d?.reason)
   state.trackingLimited = String(d.status || '').toUpperCase() === 'LIMITED'
+  if (String(d.status || '').toUpperCase() === 'NORMAL') state.trackingEverNormal = true
   state.trackingReason = String(d.reason || '').toUpperCase()
   updateTrackingBanner()
 }
@@ -892,17 +902,35 @@ const resolveStepMode = (schemaValue: boolean): boolean => {
   return !!schemaValue
 }
 
+// Deteção pela oscilação vertical: a direção da gravidade é estimada com um
+// filtro lento e a aceleração é projetada nela. Cada passo produz um pico
+// "para cima" seguido de uma descida, independentemente de como o telemóvel
+// é segurado. (A magnitude total quase não muda ao andar com o telemóvel
+// estável à frente, por isso só contava passos ao abanar.)
 const onDeviceMotion = (e: DeviceMotionEvent) => {
   const a = e.accelerationIncludingGravity
   if (!a || a.x == null || a.y == null || a.z == null) return
-  const mag = Math.hypot(a.x, a.y, a.z)
-  state.stepFiltered += (mag - state.stepFiltered) * STEP_SMOOTHING
+
+  if (!state.gravEst) {
+    state.gravEst = {x: a.x, y: a.y, z: a.z}
+    return
+  }
+  const g = state.gravEst
+  g.x += (a.x - g.x) * GRAVITY_TRACKING
+  g.y += (a.y - g.y) * GRAVITY_TRACKING
+  g.z += (a.z - g.z) * GRAVITY_TRACKING
+  const gLen = Math.hypot(g.x, g.y, g.z) || GRAVITY
+
+  // Componente vertical da aceleração linear (positivo = para cima)
+  const vertical = ((a.x - g.x) * g.x + (a.y - g.y) * g.y + (a.z - g.z) * g.z) / gLen
+  state.stepFiltered += (vertical - state.stepFiltered) * STEP_SMOOTHING
   const f = state.stepFiltered
   const t = performance.now()
+  const threshold = state.stepThreshold
 
-  if (!state.stepArmed && f < GRAVITY + STEP_REARM) {
+  if (!state.stepArmed && f < threshold * 0.25) {
     state.stepArmed = true
-  } else if (state.stepArmed && f > GRAVITY + STEP_PEAK && t - state.lastStepAt > STEP_MIN_INTERVAL_MS) {
+  } else if (state.stepArmed && f > threshold && t - state.lastStepAt > STEP_MIN_INTERVAL_MS) {
     state.stepArmed = false
     state.lastStepAt = t
     state.pendingSteps += 1
@@ -2227,6 +2255,7 @@ ecs.registerComponent({
     distanciaChegada: ecs.f32,
     modoPassos: ecs.boolean,
     comprimentoPasso: ecs.f32,
+    sensibilidadePasso: ecs.f32,
     alturaMinimap: ecs.f32,
     suavizacao: ecs.f32,
   },
@@ -2247,11 +2276,31 @@ ecs.registerComponent({
     distanciaChegada: 1.5,
     modoPassos: false,
     comprimentoPasso: 0.7,
+    sensibilidadePasso: 0.6,
     alturaMinimap: 12,
     suavizacao: 6,
   },
 
-  add: () => {
+  add: (world, component) => {
+    // Ponto de partida = posição da câmara definida no editor (lida antes de o
+    // tracking AR passar a controlar a câmara).
+    state.startPos = null
+    state.startOffset = {x: 0, z: 0}
+    state.startLocked = false
+    state.startTickAt = 0
+    state.trackingEverNormal = false
+    try {
+      const cam = component.schema.camara
+      if (cam) {
+        const p = ecs.Position.get(world, cam)
+        if (p && Number.isFinite(p.x) && Number.isFinite(p.z)) {
+          state.startPos = {x: p.x, z: p.z}
+          console.log('[navegacao-ar] ponto de partida (editor):', p.x.toFixed(2), p.z.toFixed(2))
+        }
+      }
+    } catch (err) {
+      console.warn('[navegacao-ar] não foi possível ler a posição inicial da câmara', err)
+    }
     state.urlItems = parseUrlProducts()
     state.selectedStopIndex = 0
     state.checkedInKeys.clear()
@@ -2280,7 +2329,8 @@ ecs.registerComponent({
     state.pendingSteps = 0
     state.stepCount = 0
     state.stepArmed = true
-    state.stepFiltered = GRAVITY
+    state.stepFiltered = 0
+    state.gravEst = null
     installKeyboard()
     createUI()
   },
@@ -2321,6 +2371,7 @@ ecs.registerComponent({
       distanciaChegada,
       modoPassos,
       comprimentoPasso,
+      sensibilidadePasso,
       alturaMinimap,
       suavizacao,
     } = component.schema
@@ -2489,6 +2540,27 @@ ecs.registerComponent({
     // desenhada, independentemente do modo.
     const camRealX = rawX
     const camRealZ = rawZ
+
+    // 4-. Alinhamento ao ponto de partida do editor. Enquanto o tracking
+    // arranca/calibra, a posição fica presa ao ponto de partida (a diferença
+    // é guardada como offset). Fixa-se quando o tracking fica "normal", ao fim
+    // de START_LOCK_MAX_MS, ou logo que se usem as teclas no simulador.
+    if (!state.startTickAt) state.startTickAt = now
+    if (state.startPos && !state.startLocked) {
+      const anyKey = !!(keys.w || keys.a || keys.s || keys.d || keys.q || keys.e ||
+        keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
+      state.startOffset = {x: state.startPos.x - rawX, z: state.startPos.z - rawZ}
+      const settled = now - state.startTickAt >= START_SETTLE_MS
+      if (anyKey || (settled && (state.trackingEverNormal || now - state.startTickAt >= START_LOCK_MAX_MS))) {
+        state.startLocked = true
+        console.log('[navegacao-ar] alinhado ao ponto de partida; offset',
+          state.startOffset.x.toFixed(2), state.startOffset.z.toFixed(2))
+      }
+    }
+    rawX += state.startOffset.x
+    rawZ += state.startOffset.z
+
+    state.stepThreshold = Math.max(0.15, sensibilidadePasso || 0.6)
 
     // 4a. Modo passos: a posição de navegação vem dos passos contados, não do
     // SLAM. O rumo continua a ser o da câmara.
