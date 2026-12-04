@@ -159,6 +159,7 @@ const state = {
   trailShown: 0,
   trailActive: false,
   trailFailed: false,
+  trailLogged: false,
   blockersGroupEntity: 0 as any,
   minimapHeight: 12,
 
@@ -305,12 +306,12 @@ const setArrowGreen = (arrowObj: any, green: boolean) => {
 // Rasto de setas AR ao longo do percurso
 // -----------------------------------------------------------------------------
 // Em vez de uma única seta à frente da câmara, são desenhadas várias cópias do
-// modelo da seta ao longo do caminho A*. As setas ficam paradas no mundo (a
-// distância é medida a partir do destino), por isso o utilizador "passa" por
-// elas ao andar. O número de setas diminui à medida que se aproxima do alvo.
+// modelo da seta ao longo do caminho A*, a começar logo à frente do utilizador
+// (como a linha do minimapa). O número de setas diminui à medida que se
+// aproxima do alvo.
 
 const TRAIL_POOL_MAX = 20
-const TRAIL_MIN_AHEAD = 0.9 // m: setas mais perto do utilizador não aparecem
+const TRAIL_END_MARGIN = 0.3 // m: não desenha setas por cima do destino
 
 const objectHasMesh = (obj: any) => {
   let found = false
@@ -350,6 +351,10 @@ const ensureArrowTrail = (world: any, count: number): boolean => {
     scene.add(c)
     state.trailArrows.push(c)
   }
+  if (!state.trailLogged) {
+    state.trailLogged = true
+    console.log('[navegacao-ar] rasto de setas pronto:', state.trailArrows.length, 'setas')
+  }
   return true
 }
 
@@ -367,25 +372,28 @@ const buildArrowCopy = (src: any): any => {
   const Object3DCtor = Object.getPrototypeOf(MeshCtor.prototype)?.constructor
   if (typeof Object3DCtor !== 'function') return null
 
-  src.updateMatrixWorld?.(true)
-  const invSrc = src.matrixWorld.clone().invert()
-  const srcScale = src.scale.clone()
-
   const root = new Object3DCtor()
   root.name = 'nav-trail-arrow'
   src.traverse((o: any) => {
     if (!o.isMesh || !o.geometry || !o.material) return
     const m = new MeshCtor(o.geometry, o.material)
-    // Transformação relativa à raiz da seta, sem a escala da raiz (aplicada
-    // depois em root.scale)
+    // Transformação relativa à raiz da seta, calculada só com as matrizes
+    // locais (cadeia malha -> raiz). Não depende da matriz do mundo, que pode
+    // ainda não estar atualizada logo após o modelo carregar.
     m.matrixAutoUpdate = false
-    m.matrix.copy(invSrc).multiply(o.matrixWorld)
+    m.matrix.identity()
+    let n = o
+    while (n && n !== src) {
+      n.updateMatrix?.()
+      m.matrix.premultiply(n.matrix)
+      n = n.parent
+    }
     m.matrix.decompose(m.position, m.quaternion, m.scale)
-    m.matrix.compose(m.position, m.quaternion, m.scale)
     m.frustumCulled = false
     root.add(m)
   })
-  root.scale.copy(srcScale)
+  // A escala da raiz é copiada da seta original a cada frame
+  root.scale.copy(src.scale)
   return root
 }
 
@@ -407,6 +415,7 @@ const samplePath = (pts: WorldPoint[], t: number): WorldPoint => {
 
 type TrailOptions = {
   count: number
+  start: number // m à frente do utilizador onde fica a primeira seta
   spacing: number
   offX: number // conversão referencial de navegação -> referencial do tracking
   offZ: number
@@ -428,11 +437,14 @@ const updateArrowTrail = (world: any, path: WorldPoint[], o: TrailOptions): bool
   const cx = Math.cos(o.pitchRad / 2)
 
   let shown = 0
-  // k = número de "espaçamentos" a partir do destino; começa pela seta mais
-  // próxima do utilizador e avança em direção ao alvo.
-  const kStart = Math.floor((L - TRAIL_MIN_AHEAD) / spacing)
-  for (let k = kStart; k >= 1 && shown < o.count && shown < state.trailArrows.length; k--) {
-    const t = L - k * spacing
+  // A primeira seta fica `start` metros à frente do utilizador, ao longo do
+  // percurso, e as seguintes a cada `spacing` metros até ao destino (como a
+  // linha do minimapa). O rasto acompanha o utilizador.
+  const start = Math.max(0.3, o.start)
+  const pool = state.trailArrows.length
+  for (let i = 0; i < o.count && i < pool; i++) {
+    const t = start + i * spacing
+    if (t > L - TRAIL_END_MARGIN) break
     const pt = samplePath(path, t)
     const a = samplePath(path, Math.max(0, t - 0.35))
     const b = samplePath(path, Math.min(L, t + 0.35))
@@ -2425,6 +2437,7 @@ ecs.registerComponent({
     setasMax: ecs.f32,
     setasMin: ecs.f32,
     espacamentoSetas: ecs.f32,
+    inicioRasto: ecs.f32,
     distanciaSetasMax: ecs.f32,
     alturaRasto: ecs.f32,
     distanciaVerde: ecs.f32,
@@ -2451,7 +2464,8 @@ ecs.registerComponent({
     rastoSetas: true,
     setasMax: 10,
     setasMin: 2,
-    espacamentoSetas: 1.2,
+    espacamentoSetas: 0.8,
+    inicioRasto: 1.0,
     distanciaSetasMax: 20,
     alturaRasto: -0.5,
     distanciaVerde: 4,
@@ -2554,6 +2568,7 @@ ecs.registerComponent({
       setasMax,
       setasMin,
       espacamentoSetas,
+      inicioRasto,
       distanciaSetasMax,
       alturaRasto,
       distanciaVerde,
@@ -2911,14 +2926,17 @@ ecs.registerComponent({
       const farAt = Math.max(greenAt + 1, distanciaSetasMax || 20)
       const f = Math.min(1, Math.max(0, (routeLeft - greenAt) / (farAt - greenAt)))
       const count = Math.round(nMin + (nMax - nMin) * f)
-      const offX = stepMode ? camRealX - camX : -state.startOffset.x
-      const offZ = stepMode ? camRealZ - camZ : -state.startOffset.z
+      // O rasto é preso à câmara real: o início do percurso (posição de
+      // navegação) corresponde exatamente à posição real da câmara.
+      const offX = camRealX - camX
+      const offZ = camRealZ - camZ
       const trailPath = remainingPath.length >= 2
         ? remainingPath
         : [{x: camX, z: camZ}, {x: targetPos.x, z: targetPos.z}]
       trailDrawn = updateArrowTrail(world, trailPath, {
         count,
-        spacing: espacamentoSetas || 1.2,
+        start: inicioRasto ?? 1.0,
+        spacing: espacamentoSetas || 0.8,
         offX,
         offZ,
         y: camY + (alturaRasto ?? -0.5),
