@@ -356,8 +356,9 @@ const ensureArrowTrail = (world: any, count: number): boolean => {
     const c = buildArrowCopy(src)
     if (!c) return false
     c.visible = false
-    // Mesmo "pai" da seta original, para partilharem o mesmo referencial
-    ;(src.parent || scene).add(c)
+    // Diretamente na cena (o grupo pai da seta original é gerido pelo motor
+    // e as cópias lá colocadas deixavam de aparecer)
+    scene.add(c)
     state.trailArrows.push(c)
   }
   if (!state.trailLogged) {
@@ -469,11 +470,6 @@ const updateArrowTrail = (world: any, path: WorldPoint[], o: TrailOptions): bool
       o.y,
       pt.z + o.offZ + Math.cos(yaw) * pulse
     )
-    // As coordenadas acima são do mundo; converte para o referencial do pai
-    if (arrow.parent && arrow.parent !== world.three?.scene) {
-      arrow.parent.updateMatrixWorld?.()
-      arrow.parent.worldToLocal?.(arrow.position)
-    }
     const sy = Math.sin(yaw / 2)
     const cy = Math.cos(yaw / 2)
     arrow.quaternion.set(cy * sx, sy * cx, -sy * sx, cy * cx)
@@ -499,7 +495,8 @@ const updateArrowTrail = (world: any, path: WorldPoint[], o: TrailOptions): bool
         a0.parent?.type || '?', a0.parent === world.three?.scene ? '(cena)' : '(grupo)')
     }
   }
-  return true
+  // Sem setas desenhadas (ex.: muito perto do alvo) a seta única volta a aparecer
+  return shown > 0
 }
 
 // -----------------------------------------------------------------------------
