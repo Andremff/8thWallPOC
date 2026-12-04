@@ -37,7 +37,8 @@
           "headset": "disabled",
           "phone": "AR",
           "world": {
-            "scale": "responsive"
+            "scale": "responsive",
+            "disableWorldTracking": false
           }
         }
       },
@@ -334,12 +335,11 @@
               "type": "entity",
               "id": "ba658889-66c9-41fc-aabc-c10488bcd2c8"
             },
-            "inclinacaoSeta": 10,
+            "inclinacaoSeta": 16,
             "distanciaSeta": 1.8,
             "suavizacao": 4,
             "modoPassos": true,
-            "pulsarSeta": 0,
-            "rastoSetas": true
+            "pulsarSeta": 0.01
           }
         }
       },
