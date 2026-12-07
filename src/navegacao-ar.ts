@@ -155,7 +155,11 @@ const state = {
   qrScanBusy: false,
   scannerOpen: false,
   scannerAutoChecked: false,
+  // Até ler o primeiro QR code no arranque, a navegação fica em espera
+  awaitingStartCalib: false,
   scannerOverlayEl: null as HTMLDivElement | null,
+  scannerStep1El: null as HTMLDivElement | null,
+  scannerStep2El: null as HTMLDivElement | null,
   scannerQuickBtnsEl: null as HTMLDivElement | null,
   lastQrButtonsSig: '',
   qrBtnEl: null as HTMLButtonElement | null,
@@ -1364,6 +1368,7 @@ const calibrateAtStation = (station: QrStation | null) => {
   if (station && world) {
     const pose = getStationPose(world, station)
     state.pendingCalib = {x: pose.x, z: pose.z, yaw: pose.yaw, label: station.label}
+    state.awaitingStartCalib = false
     vibrateDevice([120])
     showToast(`Posição: ${station.label} ✓`)
   } else if (state.startPos && state.startLocked) {
@@ -1487,14 +1492,29 @@ const installImageTargetListener = (world: any) => {
   state.imageTargetWorld = world
 }
 
-const openScanner = () => {
+// Passo 2: mira do leitor sobre a câmara + botões das estações
+const showScannerViewfinder = () => {
+  if (state.scannerStep1El) state.scannerStep1El.style.display = 'none'
+  if (state.scannerStep2El) state.scannerStep2El.style.display = 'flex'
+  startQrScannerLoop()
+}
+
+// startScreen = true: ecrã inicial "Localizar na Loja" (passo 1), como no
+// arranque. Caso contrário abre logo a mira (botão QR durante a navegação).
+const openScanner = (startScreen = false) => {
   if (state.qrStations.length === 0) {
     showToast('Nenhum ponto QR configurado')
     return
   }
   state.scannerOpen = true
   if (state.scannerOverlayEl) state.scannerOverlayEl.style.display = 'flex'
-  startQrScannerLoop()
+  if (startScreen) {
+    stopQrScannerLoop()
+    if (state.scannerStep1El) state.scannerStep1El.style.display = 'flex'
+    if (state.scannerStep2El) state.scannerStep2El.style.display = 'none'
+  } else {
+    showScannerViewfinder()
+  }
 }
 
 const syncQrQuickButtons = () => {
@@ -1531,7 +1551,6 @@ const syncQrQuickButtons = () => {
   }
   // Botões manuais (útil no simulador ou se a leitura falhar)
   state.qrStations.forEach((st) => makeBtn(st.label, () => calibrateAtStation(st)))
-  makeBtn('Começar na entrada', () => calibrateAtStation(null), true)
 }
 
 // -----------------------------------------------------------------------------
@@ -2159,14 +2178,84 @@ const createUI = () => {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 16px;
     padding: 24px;
     box-sizing: border-box;
+    background: rgba(10, 14, 22, 0.62);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
     pointer-events: auto;
     color: #ffffff;
   `
+
+  // Passo 1: cartão inicial "Localizar na Loja". O toque no botão serve
+  // também para pedir os sensores de movimento (obrigatório no iOS).
+  state.scannerStep1El = document.createElement('div')
+  state.scannerStep1El.style.cssText = `
+    display: none;
+    width: 100%;
+    max-width: 340px;
+    box-sizing: border-box;
+    padding: 24px 20px;
+    border-radius: 22px;
+    background: rgba(16, 18, 22, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 12px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+  `
+  const step1Icon = document.createElement('div')
+  step1Icon.innerHTML = `
+    <svg width="52" height="52" viewBox="0 0 24 24" fill="none">
+      <rect x="3" y="3" width="7" height="7" rx="1.5" stroke="#f5c518" stroke-width="2"/>
+      <rect x="14" y="3" width="7" height="7" rx="1.5" stroke="#f5c518" stroke-width="2"/>
+      <rect x="3" y="14" width="7" height="7" rx="1.5" stroke="#f5c518" stroke-width="2"/>
+      <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" fill="#f5c518"/>
+    </svg>
+  `
+  const step1Title = document.createElement('div')
+  step1Title.textContent = 'Localizar na Loja'
+  step1Title.style.cssText = 'font-size: 20px; font-weight: 800;'
+  const step1Desc = document.createElement('div')
+  step1Desc.textContent =
+    'Leia o QR Code mais próximo uma única vez para iniciar o percurso otimizado até aos seus produtos.'
+  step1Desc.style.cssText = 'font-size: 14px; color: #cbd5e1; line-height: 1.4;'
+  const startBtn = document.createElement('button')
+  startBtn.type = 'button'
+  startBtn.textContent = 'Ler QR Code e Iniciar'
+  startBtn.style.cssText = `
+    width: 100%;
+    margin-top: 4px;
+    padding: 13px 18px;
+    border: 0;
+    border-radius: 14px;
+    background: #f5c518;
+    color: #111111;
+    font-size: 15px;
+    font-weight: 800;
+    cursor: pointer;
+    touch-action: manipulation;
+  `
+  startBtn.addEventListener('click', () => {
+    if (state.stepPermissionNeeded) requestStepPermission()
+    showScannerViewfinder()
+  })
+  state.scannerStep1El.append(step1Icon, step1Title, step1Desc, startBtn)
+
+  // Passo 2: mira transparente sobre a câmara + botões das estações
+  state.scannerStep2El = document.createElement('div')
+  state.scannerStep2El.style.cssText = `
+    display: none;
+    width: 100%;
+    max-width: 340px;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 16px;
+  `
   const scannerStatus = document.createElement('div')
-  scannerStatus.textContent = 'Aponte a câmara para o QR code mais próximo'
+  scannerStatus.textContent = 'Aponte a câmara para o QR Code mais próximo'
   scannerStatus.style.cssText = `
     padding: 8px 16px;
     border-radius: 999px;
@@ -2194,7 +2283,8 @@ const createUI = () => {
     z-index: 2;
   `
   state.lastQrButtonsSig = '-'
-  state.scannerOverlayEl.append(scannerStatus, viewfinder, state.scannerQuickBtnsEl)
+  state.scannerStep2El.append(scannerStatus, viewfinder, state.scannerQuickBtnsEl)
+  state.scannerOverlayEl.append(state.scannerStep1El, state.scannerStep2El)
   root.appendChild(state.scannerOverlayEl)
 
   // 3. Ticket Verde de Check-in ao chegar ao produto
@@ -2538,6 +2628,8 @@ const removeUI = () => {
   state.toastEl = null
   state.qrBtnEl = null
   state.scannerOverlayEl = null
+  state.scannerStep1El = null
+  state.scannerStep2El = null
   state.scannerQuickBtnsEl = null
   state.lastQrButtonsSig = ''
   state.dirIconEl = null
@@ -2726,7 +2818,9 @@ const renderMinimapPass = (
 
     if (state.mapObject) state.mapObject.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = false
-    if (state.arrowObject) state.arrowObject.visible = true
+    if (state.arrowObject) {
+      state.arrowObject.visible = !state.exitReached && !state.scannerOpen && !state.awaitingStartCalib
+    }
   }
 }
 
@@ -2792,7 +2886,9 @@ const installRendererHook = (world: any) => {
 
     if (state.mapObject) state.mapObject.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = false
-    if (state.arrowObject) state.arrowObject.visible = !state.exitReached
+    if (state.arrowObject) {
+      state.arrowObject.visible = !state.exitReached && !state.scannerOpen && !state.awaitingStartCalib
+    }
     originalRender(renderScene, camera)
 
     // Leitor de QR sem <video> acessível: captura o canvas logo após a
@@ -2965,6 +3061,7 @@ ecs.registerComponent({
     state.pendingCalib = null
     state.scannerOpen = false
     state.scannerAutoChecked = false
+    state.awaitingStartCalib = false
     state.navGridVersion = 0
     state.lastPathGridVersion = -1
     state.optimizedKeyOrder = []
@@ -3099,7 +3196,10 @@ ecs.registerComponent({
     // Com estações configuradas, o leitor abre automaticamente no arranque
     if (!state.scannerAutoChecked) {
       state.scannerAutoChecked = true
-      if (stations.length > 0) openScanner()
+      if (stations.length > 0) {
+        state.awaitingStartCalib = true
+        openScanner(true)
+      }
     }
 
     installRendererHook(world)
@@ -3335,12 +3435,14 @@ ecs.registerComponent({
 
     if (!state.startTickAt) state.startTickAt = now
     if (state.startPos && !state.startLocked) {
-      const anyKey = !!(keys.w || keys.a || keys.s || keys.d || keys.q || keys.e ||
-        keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
+      // À espera do QR inicial: fica preso ao ponto de partida até à leitura
+      const anyKey = !state.awaitingStartCalib && !!(keys.w || keys.a || keys.s || keys.d ||
+        keys.q || keys.e || keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
       const r0 = rotateY(rawX, rawZ, state.navYawFix)
       state.startOffset = {x: state.startPos.x - r0.x, z: state.startPos.z - r0.z}
       const settled = now - state.startTickAt >= START_SETTLE_MS
-      if (anyKey || (settled && (state.trackingEverNormal || now - state.startTickAt >= START_LOCK_MAX_MS))) {
+      if (!state.awaitingStartCalib &&
+        (anyKey || (settled && (state.trackingEverNormal || now - state.startTickAt >= START_LOCK_MAX_MS)))) {
         state.startLocked = true
         console.log('[navegacao-ar] alinhado ao ponto de partida; offset',
           state.startOffset.x.toFixed(2), state.startOffset.z.toFixed(2))
@@ -3386,6 +3488,7 @@ ecs.registerComponent({
       }
       state.pdrLastCam = {x: rawX, z: rawZ}
 
+      if (state.awaitingStartCalib) state.pendingSteps = 0
       if (state.pendingSteps > 0) {
         const stepLen = Math.max(0.3, comprimentoPasso || 0.7)
         moveWithCollision(
@@ -3601,7 +3704,7 @@ ecs.registerComponent({
     updateCheckinAutoDismiss(world, camX, camZ, now)
 
     // Dispara Check-in verde (produto) ou Mensagem Final (saída)
-    if (arrivedNow) {
+    if (arrivedNow && !state.awaitingStartCalib) {
       if (activeStop.isExit) {
         if (!state.exitReached) {
           state.exitReached = true
