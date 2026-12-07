@@ -1,0 +1,23 @@
+{
+  "type": "PLANAR",
+  "properties": {
+    "top": 0,
+    "left": 80,
+    "width": 480,
+    "height": 640,
+    "isRotated": false,
+    "originalWidth": 640,
+    "originalHeight": 640
+  },
+  "imagePath": "image-targets/qr1_luminance.png",
+  "metadata": null,
+  "name": "qr1",
+  "resources": {
+    "originalImage": "qr1_original.png",
+    "croppedImage": "qr1_cropped.png",
+    "thumbnailImage": "qr1_thumbnail.png",
+    "luminanceImage": "qr1_luminance.png"
+  },
+  "created": 1796387869107,
+  "updated": 1796387945279
+}

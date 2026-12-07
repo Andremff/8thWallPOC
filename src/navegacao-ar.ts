@@ -23,9 +23,11 @@ const START_LOCK_MAX_MS = 8000 // máximo à espera do tracking "normal" no arra
 const CHECKIN_AUTO_DISMISS_MS = 10000 // fecha o cartão de chegada após 10 s
 const CHECKIN_DISMISS_DISTANCE = 5 // ...ou quando o utilizador se afasta 5 m do alvo
 const POS_DEADZONE = 0.02
-const GRID_CELL_SIZE = 0.35
-const REPATH_INTERVAL_MS = 1500 // recálculo periódico da rota (a rota fica estável)
-const OFF_ROUTE_REPATH = 1.5 // m: fora da rota mais do que isto -> recalcula já
+const GRID_CELL_SIZE = 0.2 // grelha mais fina: bloqueios mais detalhados
+const OFF_ROUTE_REPATH = 1.8 // m: só recalcula a rota se sair mesmo do corredor
+const OFF_ROUTE_COOLDOWN_MS = 800
+const COLLISION_SUBSTEP = 0.1 // m: os passos são divididos para não atravessar paredes finas
+const QR_SCAN_INTERVAL_MS = 250
 
 type DirectionMode = 'arrived' | 'front' | 'right' | 'left' | 'back'
 
@@ -45,6 +47,13 @@ interface ActiveStop {
   product: string
   image: string
   isExit: boolean
+}
+
+interface QrStation {
+  index: number
+  code: string
+  label: string
+  eid: any
 }
 
 interface GridCell {
@@ -78,6 +87,13 @@ interface OrientedBlocker {
 }
 
 const keys: Record<string, boolean> = {}
+
+// Leitor de QR code
+let qrCanvas: HTMLCanvasElement | null = null
+let qrCtx: CanvasRenderingContext2D | null = null
+let jsQrLoadPromise: Promise<any> | null = null
+let qrCapturePending = false
+let qrCanvasReady = false
 
 const state = {
   renderer: null as any,
@@ -125,12 +141,45 @@ const state = {
   startLocked: false,
   startTickAt: 0,
   trackingEverNormal: false,
+
+  // Transformação tracking -> mapa: nav = Rot(navYawFix) * tracking + startOffset.
+  // navYawFix só muda com a leitura de um QR code (alinha a direção).
+  navYawFix: 0,
+  pendingCalib: null as null | {x: number, z: number, yaw: number | null, label: string},
+
+  // Leitor de QR code + estações
+  worldRef: null as any,
+  qrStations: [] as QrStation[],
+  qrDetector: null as any,
+  qrScanTimer: 0 as any,
+  qrScanBusy: false,
+  scannerOpen: false,
+  scannerAutoChecked: false,
+  scannerOverlayEl: null as HTMLDivElement | null,
+  scannerQuickBtnsEl: null as HTMLDivElement | null,
+  lastQrButtonsSig: '',
+  qrBtnEl: null as HTMLButtonElement | null,
+  toastEl: null as HTMLDivElement | null,
+  toastTimer: 0 as any,
   stepPermBtnEl: null as HTMLButtonElement | null,
   smoothDist: -1,
   lastTickTime: 0,
 
   // Navegação e Pathfinding com Bloqueios
   navGrid: null as NavGrid | null,
+  navGridVersion: 0,
+  lastPathGridVersion: -1,
+
+  // Otimização da ordem dos produtos
+  optimizedKeyOrder: [] as string[],
+  lastRawStopsSignature: '',
+  routeOptimizedGridVersion: -1,
+  forceReoptimizeAfterQR: false,
+  userManuallySelectedStop: false,
+
+  // Image targets (QR codes reconhecidos como imagem)
+  imageTargetWorld: null as any,
+  lastImageCalibAt: {} as Record<string, number>,
   lastGridBuildTime: 0,
   mapSeenAt: 0,
   pixelRatioCapAttempts: 0,
@@ -249,6 +298,13 @@ const normalizeAngle = (angle: number): number => {
   return a
 }
 
+// Roda um vetor (x, z) por `a` rad no mesmo sentido do yaw = atan2(x, z)
+const rotateY = (x: number, z: number, a: number) => {
+  const c = Math.cos(a)
+  const sn = Math.sin(a)
+  return {x: x * c + z * sn, z: -x * sn + z * c}
+}
+
 const lerpAngle = (current: number, target: number, alpha: number): number =>
   current + normalizeAngle(target - current) * alpha
 
@@ -351,6 +407,40 @@ const gridToWorld = (grid: NavGrid, gx: number, gz: number): WorldPoint => ({
 const isWalkable = (grid: NavGrid, gx: number, gz: number): boolean => {
   if (gx < 0 || gx >= grid.cols || gz < 0 || gz >= grid.rows) return false
   return grid.blocked[gz * grid.cols + gx] === 0
+}
+
+const isWorldWalkable = (grid: NavGrid | null, x: number, z: number): boolean => {
+  if (!grid) return true
+  if (x < grid.minX || x > grid.maxX || z < grid.minZ || z > grid.maxZ) return true
+  const c = worldToGrid(grid, x, z)
+  return isWalkable(grid, c.gx, c.gz)
+}
+
+// Move uma posição (modo passos) sem atravessar paredes/bloqueios: o passo é
+// dividido em pequenos troços e, contra uma parede, desliza ao longo dela.
+// Se a posição atual já estiver dentro de uma zona bloqueada (ex.: deriva),
+// move-se livremente para não ficar preso.
+const moveWithCollision = (pos: {x: number, z: number}, dx: number, dz: number) => {
+  const grid = state.navGrid
+  const len = Math.hypot(dx, dz)
+  if (len < 1e-6) return
+  const n = Math.max(1, Math.ceil(len / COLLISION_SUBSTEP))
+  const sx = dx / n
+  const sz = dz / n
+  for (let i = 0; i < n; i++) {
+    const nx = pos.x + sx
+    const nz = pos.z + sz
+    if (!grid || !isWorldWalkable(grid, pos.x, pos.z) || isWorldWalkable(grid, nx, nz)) {
+      pos.x = nx
+      pos.z = nz
+    } else if (isWorldWalkable(grid, nx, pos.z)) {
+      pos.x = nx
+    } else if (isWorldWalkable(grid, pos.x, nz)) {
+      pos.z = nz
+    } else {
+      return
+    }
+  }
 }
 
 const findNearestWalkable = (grid: NavGrid, wx: number, wz: number): GridCell => {
@@ -554,7 +644,7 @@ const rebuildNavigationGrid = (world: any, mapObj: any, blockersGroupEid: any): 
       const triMinY = Math.min(va.y, vb.y, vc.y)
       const triMaxY = Math.max(va.y, vb.y, vc.y)
 
-      if (triMaxY > floorY + 0.22 && triMinY < floorY + 2.2) {
+      if (triMaxY > floorY + 0.35 && triMinY < floorY + 2.2) {
         markLineBlocked(va.x, va.z, vb.x, vb.z)
         markLineBlocked(vb.x, vb.z, vc.x, vc.z)
         markLineBlocked(vc.x, vc.z, va.x, va.z)
@@ -562,36 +652,14 @@ const rebuildNavigationGrid = (world: any, mapObj: any, blockersGroupEid: any): 
     }
   }
 
+  // Sem dilatação: com a grelha de 0,2 m as paredes ficam com o contorno real
   const blocked = new Uint8Array(cols * rows)
-  let freeCount = 0
-  for (let gz = 0; gz < rows; gz++) {
-    for (let gx = 0; gx < cols; gx++) {
-      let near = false
-      for (let dz = -1; dz <= 1 && !near; dz++) {
-        for (let dx = -1; dx <= 1 && !near; dx++) {
-          const nx = gx + dx
-          const nz = gz + dz
-          if (nx >= 0 && nx < cols && nz >= 0 && nz < rows && mapObstacles[nz * cols + nx] === 1) {
-            near = true
-          }
-        }
-      }
-      if (near) {
-        blocked[gz * cols + gx] = 1
-      } else {
-        freeCount++
-      }
-    }
-  }
-
-  if (freeCount < cols * rows * 0.12) {
-    blocked.set(mapObstacles)
-  }
+  blocked.set(mapObstacles)
 
   const customBlockers = collectOrientedBlockers(world, blockersGroupEid)
   if (customBlockers.length > 0) {
     const testPt = mapObj.position.clone()
-    const halfPad = GRID_CELL_SIZE * 0.45
+    const halfPad = 0.05 // margem mínima: segue a forma exata de cada bloqueio
 
     for (let gz = 0; gz < rows; gz++) {
       const wz = minZ + (gz + 0.5) * GRID_CELL_SIZE
@@ -627,6 +695,7 @@ const rebuildNavigationGrid = (world: any, mapObj: any, blockersGroupEid: any): 
     cellSize: GRID_CELL_SIZE,
     blocked,
   }
+  state.navGridVersion++
 
   return true
 }
@@ -690,7 +759,6 @@ const computePathAStar = (
   const fScore = new Float32Array(total).fill(Infinity)
   const cameFrom = new Int32Array(total).fill(-1)
   const closed = new Uint8Array(total)
-  const inOpen = new Uint8Array(total)
 
   const startIdx = start.gz * grid.cols + start.gx
   const goalIdx = goal.gz * grid.cols + goal.gx
@@ -698,8 +766,47 @@ const computePathAStar = (
   gScore[startIdx] = 0
   fScore[startIdx] = Math.hypot(goal.gx - start.gx, goal.gz - start.gz)
 
-  const openList: number[] = [startIdx]
-  inOpen[startIdx] = 1
+  // Lista aberta como heap binário (com entradas obsoletas ignoradas): muito
+  // mais rápido do que procurar o mínimo numa lista, importante com a grelha
+  // fina e com o otimizador de rota (várias pesquisas A* seguidas).
+  const heapIdx: number[] = []
+  const heapF: number[] = []
+  const heapPush = (idx: number, f: number) => {
+    let i = heapIdx.length
+    heapIdx.push(idx)
+    heapF.push(f)
+    while (i > 0) {
+      const parent = (i - 1) >> 1
+      if (heapF[parent] <= heapF[i]) break
+      ;[heapIdx[parent], heapIdx[i]] = [heapIdx[i], heapIdx[parent]]
+      ;[heapF[parent], heapF[i]] = [heapF[i], heapF[parent]]
+      i = parent
+    }
+  }
+  const heapPop = (): number => {
+    const top = heapIdx[0]
+    const lastIdx = heapIdx.pop()!
+    const lastF = heapF.pop()!
+    if (heapIdx.length > 0) {
+      heapIdx[0] = lastIdx
+      heapF[0] = lastF
+      let i = 0
+      const n = heapIdx.length
+      for (;;) {
+        const l = i * 2 + 1
+        const r = l + 1
+        let m = i
+        if (l < n && heapF[l] < heapF[m]) m = l
+        if (r < n && heapF[r] < heapF[m]) m = r
+        if (m === i) break
+        ;[heapIdx[m], heapIdx[i]] = [heapIdx[i], heapIdx[m]]
+        ;[heapF[m], heapF[i]] = [heapF[i], heapF[m]]
+        i = m
+      }
+    }
+    return top
+  }
+  heapPush(startIdx, fScore[startIdx])
 
   const dirs = [
     {dx: 1, dz: 0, cost: 1},
@@ -712,19 +819,9 @@ const computePathAStar = (
     {dx: -1, dz: -1, cost: Math.SQRT2},
   ]
 
-  while (openList.length > 0) {
-    let bestPos = 0
-    let current = openList[0]
-    let bestF = fScore[current]
-
-    for (let i = 1; i < openList.length; i++) {
-      const idx = openList[i]
-      if (fScore[idx] < bestF) {
-        bestF = fScore[idx]
-        current = idx
-        bestPos = i
-      }
-    }
+  while (heapIdx.length > 0) {
+    const current = heapPop()
+    if (closed[current] === 1) continue // entrada obsoleta
 
     if (current === goalIdx) {
       const cells: GridCell[] = []
@@ -747,9 +844,6 @@ const computePathAStar = (
       return {points: pts, distance: dist}
     }
 
-    openList[bestPos] = openList[openList.length - 1]
-    openList.pop()
-    inOpen[current] = 0
     closed[current] = 1
 
     const cx = current % grid.cols
@@ -771,10 +865,7 @@ const computePathAStar = (
         cameFrom[nIdx] = current
         gScore[nIdx] = nextG
         fScore[nIdx] = nextG + Math.hypot(goal.gx - nx, goal.gz - nz)
-        if (inOpen[nIdx] === 0) {
-          openList.push(nIdx)
-          inOpen[nIdx] = 1
-        }
+        heapPush(nIdx, fScore[nIdx])
       }
     }
   }
@@ -783,6 +874,125 @@ const computePathAStar = (
     points: [startWorld, goalWorld],
     distance: Math.hypot(goalWorld.x - startWorld.x, goalWorld.z - startWorld.z),
   }
+}
+
+// Ordena os produtos pelo percurso real mais curto (distâncias A*) a partir da
+// posição atual até à Saída. Até 7 produtos: procura exaustiva; acima disso:
+// vizinho mais próximo + melhoria 2-opt.
+const optimizeProductStopsOrder = (
+  world: any,
+  grid: NavGrid | null,
+  startPos: WorldPoint,
+  productStops: ActiveStop[],
+  exitStop: ActiveStop | null
+): string[] => {
+  if (productStops.length <= 1) {
+    return productStops.map((st) => st.key)
+  }
+
+  const tmpVec = ecs.math.vec3.zero()
+  const stopPositions: WorldPoint[] = productStops.map((st) => {
+    world.transform.getWorldPosition(st.eid, tmpVec)
+    return {x: tmpVec.x, z: tmpVec.z}
+  })
+
+  let exitPos: WorldPoint | null = null
+  if (exitStop) {
+    world.transform.getWorldPosition(exitStop.eid, tmpVec)
+    exitPos = {x: tmpVec.x, z: tmpVec.z}
+  }
+
+  const n = productStops.length
+  const nodes: WorldPoint[] = [startPos, ...stopPositions]
+  if (exitPos) nodes.push(exitPos)
+
+  const totalNodes = nodes.length
+  const distMat: number[][] = Array.from({length: totalNodes}, () => Array(totalNodes).fill(0))
+  for (let i = 0; i < totalNodes; i++) {
+    for (let j = i + 1; j < totalNodes; j++) {
+      const d = computePathAStar(grid, nodes[i], nodes[j]).distance
+      distMat[i][j] = d
+      distMat[j][i] = d
+    }
+  }
+
+  const exitIdx = exitPos ? n + 1 : -1
+
+  if (n <= 7) {
+    let bestOrder: number[] = []
+    let bestScore = Infinity
+    const used = new Uint8Array(n + 1)
+    const seq: number[] = []
+
+    const backtrack = (lastNode: number, costSoFar: number) => {
+      if (costSoFar >= bestScore) return
+      if (seq.length === n) {
+        const exitLeg = exitIdx !== -1 ? distMat[lastNode][exitIdx] : 0
+        const nearStartBias = distMat[0][seq[0]] * 0.05
+        const totalScore = costSoFar + exitLeg + nearStartBias
+        if (totalScore < bestScore) {
+          bestScore = totalScore
+          bestOrder = [...seq]
+        }
+        return
+      }
+      for (let next = 1; next <= n; next++) {
+        if (used[next]) continue
+        used[next] = 1
+        seq.push(next)
+        backtrack(next, costSoFar + distMat[lastNode][next])
+        seq.pop()
+        used[next] = 0
+      }
+    }
+
+    backtrack(0, 0)
+    return bestOrder.map((idx) => productStops[idx - 1].key)
+  }
+
+  const visited = new Uint8Array(n + 1)
+  const route: number[] = []
+  let curr = 0
+  for (let step = 0; step < n; step++) {
+    let bestNext = -1
+    let bestD = Infinity
+    for (let cand = 1; cand <= n; cand++) {
+      if (!visited[cand] && distMat[curr][cand] < bestD) {
+        bestD = distMat[curr][cand]
+        bestNext = cand
+      }
+    }
+    visited[bestNext] = 1
+    route.push(bestNext)
+    curr = bestNext
+  }
+
+  const routeCost = (r: number[]) => {
+    let c = distMat[0][r[0]] * 1.05
+    for (let i = 0; i < r.length - 1; i++) c += distMat[r[i]][r[i + 1]]
+    if (exitIdx !== -1) c += distMat[r[r.length - 1]][exitIdx]
+    return c
+  }
+
+  let improved = true
+  while (improved) {
+    improved = false
+    for (let i = 0; i < route.length - 1; i++) {
+      for (let k = i + 1; k < route.length; k++) {
+        const candidate = [
+          ...route.slice(0, i),
+          ...route.slice(i, k + 1).reverse(),
+          ...route.slice(k + 1),
+        ]
+        if (routeCost(candidate) + 0.01 < routeCost(route)) {
+          route.splice(0, route.length, ...candidate)
+          improved = true
+        }
+      }
+    }
+  }
+
+  return route.map((idx) => productStops[idx - 1].key)
 }
 
 const getSteeringWaypoint = (waypoints: WorldPoint[], lookaheadDist = 1.4): WorldPoint => {
@@ -989,6 +1199,339 @@ const updateStepUi = () => {
     state.stepPermBtnEl.style.display =
       state.stepModeActive && state.stepPermissionNeeded ? 'block' : 'none'
   }
+}
+
+// -----------------------------------------------------------------------------
+// Leitor de QR Code (BarcodeDetector no Android/Chrome, jsQR no iOS)
+// -----------------------------------------------------------------------------
+// Cada estação (pontoQR1..4) é uma entidade colocada no editor onde o QR
+// físico está afixado. Ao ler o QR, a posição de navegação passa a ser a da
+// estação e, se qrAlinharDirecao estiver ligado, a direção passa a ser a do
+// eixo -Z da entidade (a direção para onde o utilizador olha ao ler o QR).
+
+const showToast = (msg: string) => {
+  const el = state.toastEl
+  if (!el) return
+  el.textContent = msg
+  el.style.display = 'block'
+  if (state.toastTimer) clearTimeout(state.toastTimer)
+  state.toastTimer = setTimeout(() => {
+    if (state.toastEl) state.toastEl.style.display = 'none'
+  }, 2400)
+}
+
+const loadJsQr = (): Promise<any> => {
+  if (typeof (window as any).jsQR === 'function') {
+    return Promise.resolve((window as any).jsQR)
+  }
+  if (jsQrLoadPromise) return jsQrLoadPromise
+
+  const loadScript = (src: string) =>
+    new Promise<any>((resolve, reject) => {
+      const el = document.createElement('script')
+      el.src = src
+      el.async = true
+      el.onload = () =>
+        typeof (window as any).jsQR === 'function'
+          ? resolve((window as any).jsQR)
+          : reject(new Error('jsQR indisponível'))
+      el.onerror = reject
+      document.head.appendChild(el)
+    })
+
+  jsQrLoadPromise = loadScript('https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js')
+    .catch(() => loadScript('https://unpkg.com/jsqr@1.4.0/dist/jsQR.js'))
+    .catch(() => {
+      jsQrLoadPromise = null
+      return null
+    })
+
+  return jsQrLoadPromise
+}
+
+const captureSourceToQrCanvas = (source: HTMLVideoElement | HTMLCanvasElement): boolean => {
+  const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.width
+  const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.height
+  if (!srcW || !srcH) return false
+
+  const maxDim = 640
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH))
+  const w = Math.max(1, Math.round(srcW * scale))
+  const h = Math.max(1, Math.round(srcH * scale))
+
+  if (!qrCanvas) {
+    qrCanvas = document.createElement('canvas')
+    qrCtx = qrCanvas.getContext('2d', {willReadFrequently: true})
+  }
+  if (!qrCtx) return false
+  if (qrCanvas.width !== w || qrCanvas.height !== h) {
+    qrCanvas.width = w
+    qrCanvas.height = h
+  }
+
+  try {
+    qrCtx.drawImage(source, 0, 0, w, h)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const matchStationByText = (rawText: string): QrStation | null => {
+  const norm = normalizeKey(rawText)
+  if (!norm || state.qrStations.length === 0) return null
+
+  let paramToken = ''
+  try {
+    if (rawText.includes('://') || rawText.includes('?')) {
+      const u = new URL(rawText, window.location.origin)
+      paramToken = normalizeKey(
+        u.searchParams.get('qr') || u.searchParams.get('pos') || u.searchParams.get('start') || ''
+      )
+    }
+  } catch {
+    // ignora
+  }
+
+  for (const st of state.qrStations) {
+    const codeNorm = normalizeKey(st.code)
+    const labelNorm = normalizeKey(st.label)
+    const slotId = `qr${st.index + 1}`
+    if (
+      norm === codeNorm ||
+      norm === labelNorm ||
+      norm === slotId ||
+      (paramToken && (paramToken === codeNorm || paramToken === slotId)) ||
+      (codeNorm.length >= 2 && norm.includes(codeNorm))
+    ) {
+      return st
+    }
+  }
+  return null
+}
+
+// Posição e direção (yaw = atan2(x, z) do eixo -Z) da entidade da estação
+const getStationPose = (world: any, station: QrStation) => {
+  const p = ecs.math.vec3.zero()
+  world.transform.getWorldPosition(station.eid, p)
+
+  let q: any = null
+  const obj = world.three?.entityToObject?.get(station.eid)
+  if (obj && typeof obj.getWorldQuaternion === 'function') {
+    obj.updateMatrixWorld?.(true)
+    q = obj.quaternion.clone()
+    obj.getWorldQuaternion(q)
+  } else {
+    try {
+      q = ecs.Quaternion.get(world, station.eid)
+    } catch {
+      q = null
+    }
+  }
+
+  let yaw: number | null = null
+  if (q) {
+    const x = q.x || 0
+    const y = q.y || 0
+    const z = q.z || 0
+    const w = q.w ?? 1
+    const fx = -2 * (x * z + w * y)
+    const fz = -(1 - 2 * (x * x + y * y))
+    if (Math.hypot(fx, fz) > 1e-4) yaw = Math.atan2(fx, fz)
+  }
+  return {x: p.x, z: p.z, yaw}
+}
+
+const stopQrScannerLoop = () => {
+  if (state.qrScanTimer) {
+    clearInterval(state.qrScanTimer)
+    state.qrScanTimer = 0
+  }
+  state.qrScanBusy = false
+  qrCapturePending = false
+  qrCanvasReady = false
+}
+
+const closeScanner = () => {
+  state.scannerOpen = false
+  stopQrScannerLoop()
+  if (state.scannerOverlayEl) state.scannerOverlayEl.style.display = 'none'
+}
+
+// station = null -> "começar na entrada" (ponto de partida do editor)
+const calibrateAtStation = (station: QrStation | null) => {
+  const world = state.worldRef
+  if (station && world) {
+    const pose = getStationPose(world, station)
+    state.pendingCalib = {x: pose.x, z: pose.z, yaw: pose.yaw, label: station.label}
+    vibrateDevice([120])
+    showToast(`Posição: ${station.label} ✓`)
+  } else if (state.startPos && state.startLocked) {
+    // Já em navegação: volta a colocar o utilizador no ponto de partida
+    state.pendingCalib = {x: state.startPos.x, z: state.startPos.z, yaw: null, label: 'entrada'}
+    showToast('Posição: entrada ✓')
+  }
+  // (no arranque, sem QR, o alinhamento normal ao ponto de partida continua)
+  closeScanner()
+}
+
+const startQrScannerLoop = () => {
+  stopQrScannerLoop()
+
+  const DetectorCtor = (window as any).BarcodeDetector
+  if (typeof DetectorCtor === 'function' && !state.qrDetector) {
+    try {
+      state.qrDetector = new DetectorCtor({formats: ['qr_code']})
+    } catch {
+      state.qrDetector = null
+    }
+  }
+  if (!state.qrDetector) {
+    void loadJsQr()
+  }
+
+  state.qrScanTimer = setInterval(async () => {
+    if (!state.scannerOpen || state.qrScanBusy) return
+    state.qrScanBusy = true
+    try {
+      // Fonte da imagem: o <video> da câmara, ou o canvas do renderer
+      // (capturado logo após a renderização, ver installRendererHook)
+      let videoSource: HTMLVideoElement | null = null
+      const videos = document.querySelectorAll('video')
+      for (let i = 0; i < videos.length; i++) {
+        const v = videos[i]
+        if (!v.paused && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+          videoSource = v
+          break
+        }
+      }
+
+      let hasFrame = false
+      if (videoSource) {
+        hasFrame = captureSourceToQrCanvas(videoSource)
+      } else if (qrCanvasReady && qrCanvas) {
+        qrCanvasReady = false
+        hasFrame = true
+      } else {
+        qrCapturePending = true
+        return
+      }
+      if (!hasFrame || !qrCanvas || !qrCtx) return
+
+      // Android / Chrome: BarcodeDetector nativo
+      if (state.qrDetector) {
+        const codes = await state.qrDetector.detect(qrCanvas)
+        for (const code of codes || []) {
+          const raw = String(code.rawValue || '').trim()
+          const matched = raw ? matchStationByText(raw) : null
+          if (matched) {
+            calibrateAtStation(matched)
+            return
+          }
+        }
+        return
+      }
+
+      // iOS (Safari / Chrome iOS) e restantes: jsQR
+      const jsQR = typeof (window as any).jsQR === 'function'
+        ? (window as any).jsQR
+        : await loadJsQr()
+      if (!jsQR) return
+
+      const imgData = qrCtx.getImageData(0, 0, qrCanvas.width, qrCanvas.height)
+      const decoded = jsQR(imgData.data, imgData.width, imgData.height, {
+        inversionAttempts: 'attemptBoth',
+      })
+      const raw = String(decoded?.data || '').trim()
+      const matched = raw ? matchStationByText(raw) : null
+      if (matched) calibrateAtStation(matched)
+    } catch {
+      // frame ocupado: tenta no ciclo seguinte
+    } finally {
+      state.qrScanBusy = false
+    }
+  }, QR_SCAN_INTERVAL_MS)
+}
+
+// Image targets: os QR codes também podem ser registados no 8th Wall como
+// image targets com o mesmo nome da estação (qr1, qr2...). Ao serem
+// reconhecidos pela câmara, calibram a posição mesmo sem o leitor aberto.
+const IMG_FOUND_EVT = (ecs.events as any)?.REALITY_IMAGE_FOUND || 'reality.imagefound'
+const IMAGE_RECALIB_COOLDOWN_MS = 5000
+
+const onImageTargetFound = (event: any) => {
+  const d = event?.data ?? event ?? {}
+  const name = String(d.name || '')
+  const matched = matchStationByText(name)
+  console.log('[navegacao-ar] image target encontrado:', name, matched ? `-> ${matched.label}` : '(sem estação)')
+  if (!matched) return
+  const now = performance.now()
+  const last = state.lastImageCalibAt[matched.code] || 0
+  if (now - last < IMAGE_RECALIB_COOLDOWN_MS) return
+  state.lastImageCalibAt[matched.code] = now
+  calibrateAtStation(matched)
+}
+
+const removeImageTargetListener = () => {
+  const w = state.imageTargetWorld
+  if (w?.events?.removeListener) {
+    w.events.removeListener(w.events.globalId, IMG_FOUND_EVT, onImageTargetFound)
+  }
+  state.imageTargetWorld = null
+}
+
+const installImageTargetListener = (world: any) => {
+  if (state.imageTargetWorld === world || !world?.events?.addListener) return
+  removeImageTargetListener()
+  world.events.addListener(world.events.globalId, IMG_FOUND_EVT, onImageTargetFound)
+  state.imageTargetWorld = world
+}
+
+const openScanner = () => {
+  if (state.qrStations.length === 0) {
+    showToast('Nenhum ponto QR configurado')
+    return
+  }
+  state.scannerOpen = true
+  if (state.scannerOverlayEl) state.scannerOverlayEl.style.display = 'flex'
+  startQrScannerLoop()
+}
+
+const syncQrQuickButtons = () => {
+  const wrap = state.scannerQuickBtnsEl
+  if (state.qrBtnEl) state.qrBtnEl.style.display = state.qrStations.length > 0 ? 'inline-flex' : 'none'
+  if (!wrap) return
+
+  const sig = state.qrStations.map((st) => `${st.code}:${st.label}`).join('|')
+  if (sig === state.lastQrButtonsSig) return
+  state.lastQrButtonsSig = sig
+
+  wrap.innerHTML = ''
+  const makeBtn = (text: string, onClick: () => void, primary = false) => {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.textContent = text
+    btn.style.cssText = `
+      padding: 8px 12px;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      border-radius: 999px;
+      background: ${primary ? '#f5c518' : 'rgba(16, 18, 22, 0.78)'};
+      color: ${primary ? '#111111' : '#ffffff'};
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      touch-action: manipulation;
+    `
+    btn.addEventListener('click', () => {
+      // Um toque do utilizador: aproveita para pedir os sensores no iOS
+      if (state.stepPermissionNeeded) requestStepPermission()
+      onClick()
+    })
+    wrap.appendChild(btn)
+  }
+  // Botões manuais (útil no simulador ou se a leitura falhar)
+  state.qrStations.forEach((st) => makeBtn(st.label, () => calibrateAtStation(st)))
+  makeBtn('Começar na entrada', () => calibrateAtStation(null), true)
 }
 
 // -----------------------------------------------------------------------------
@@ -1258,8 +1801,10 @@ const showExitFinishedModal = () => {
   if (state.exitOverlayEl) state.exitOverlayEl.style.display = 'flex'
 }
 
-const selectStop = (index: number) => {
+const selectStop = (index: number, isManual = false) => {
   if (state.stops.length === 0) return
+  // Escolha manual: a ordem otimizada deixa de reorganizar as paragens
+  if (isManual) state.userManuallySelectedStop = true
   const clamped = ((index % state.stops.length) + state.stops.length) % state.stops.length
   state.selectedStopIndex = clamped
   state.smoothDist = -1
@@ -1278,6 +1823,10 @@ const resetExperience = () => {
   state.exitReached = false
   state.lastStopsSignature = ''
   state.lastRenderedCardKey = ''
+  state.userManuallySelectedStop = false
+  state.optimizedKeyOrder = []
+  state.routeOptimizedGridVersion = -1
+  state.forceReoptimizeAfterQR = true
   selectStop(0)
   syncDropdownOptions()
 }
@@ -1501,7 +2050,7 @@ const createUI = () => {
   state.selectEl.addEventListener('change', () => {
     const idx = Number(state.selectEl?.value || 0)
     if (!Number.isNaN(idx)) {
-      selectStop(idx)
+      selectStop(idx, true)
     }
   })
 
@@ -1550,14 +2099,103 @@ const createUI = () => {
   state.stepPermBtnEl.addEventListener('click', requestStepPermission)
   updateStepUi()
 
+  // Botão discreto para ler um QR code de posição (ao lado do alvo)
+  state.qrBtnEl = document.createElement('button')
+  state.qrBtnEl.type = 'button'
+  state.qrBtnEl.textContent = 'QR'
+  state.qrBtnEl.title = 'Ler QR code de posição'
+  state.qrBtnEl.style.cssText = `
+    display: none;
+    align-items: center;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(245, 197, 24, 0.6);
+    background: rgba(16, 18, 22, 0.82);
+    color: #f5c518;
+    font-size: 11px;
+    font-weight: 800;
+    cursor: pointer;
+    pointer-events: auto;
+    touch-action: manipulation;
+  `
+  state.qrBtnEl.addEventListener('click', () => {
+    if (state.stepPermissionNeeded) requestStepPermission()
+    openScanner()
+  })
+
+  const subRow = document.createElement('div')
+  subRow.style.cssText = 'display: flex; align-items: center; justify-content: center; gap: 8px; max-width: 100%;'
+  subRow.append(compactDropdownWrap, state.qrBtnEl)
+
+  state.toastEl = document.createElement('div')
+  state.toastEl.style.cssText = `
+    display: none;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(22, 163, 74, 0.94);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+  `
+
   topStack.append(
     topBar,
-    compactDropdownWrap,
+    subRow,
+    state.toastEl,
     state.trackingBannerEl,
     state.stepInfoEl,
     state.stepPermBtnEl
   )
   root.appendChild(topStack)
+
+  // Ecrã do leitor de QR code (mira transparente sobre a câmara)
+  state.scannerOverlayEl = document.createElement('div')
+  state.scannerOverlayEl.style.cssText = `
+    position: fixed;
+    inset: 0;
+    z-index: 9995;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 24px;
+    box-sizing: border-box;
+    pointer-events: auto;
+    color: #ffffff;
+  `
+  const scannerStatus = document.createElement('div')
+  scannerStatus.textContent = 'Aponte a câmara para o QR code mais próximo'
+  scannerStatus.style.cssText = `
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(16, 18, 22, 0.88);
+    font-size: 13px;
+    font-weight: 700;
+    text-align: center;
+  `
+  const viewfinder = document.createElement('div')
+  viewfinder.style.cssText = `
+    width: 220px;
+    height: 220px;
+    border-radius: 22px;
+    border: 3px solid #f5c518;
+    box-shadow: 0 0 0 2000px rgba(0, 0, 0, 0.35);
+    background: transparent;
+  `
+  state.scannerQuickBtnsEl = document.createElement('div')
+  state.scannerQuickBtnsEl.style.cssText = `
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 6px;
+    z-index: 2;
+  `
+  state.lastQrButtonsSig = '-'
+  state.scannerOverlayEl.append(scannerStatus, viewfinder, state.scannerQuickBtnsEl)
+  root.appendChild(state.scannerOverlayEl)
 
   // 3. Ticket Verde de Check-in ao chegar ao produto
   state.checkinOverlayEl = document.createElement('div')
@@ -1627,7 +2265,7 @@ const createUI = () => {
   `
   state.checkinNextBtnEl.addEventListener('click', () => {
     const nextIdx = getNextRecommendedStopIndex(state.selectedStopIndex)
-    selectStop(nextIdx)
+    selectStop(nextIdx, true)
   })
 
   state.checkinOverlayEl.append(
@@ -1845,7 +2483,7 @@ const createUI = () => {
       resetExperience()
     } else {
       const nextIdx = getNextRecommendedStopIndex(state.selectedStopIndex)
-      selectStop(nextIdx)
+      selectStop(nextIdx, true)
     }
   })
 
@@ -1894,7 +2532,14 @@ const createUI = () => {
 }
 
 const removeUI = () => {
+  if (state.toastTimer) clearTimeout(state.toastTimer)
+  state.toastTimer = 0
   document.getElementById(UI_ID)?.remove()
+  state.toastEl = null
+  state.qrBtnEl = null
+  state.scannerOverlayEl = null
+  state.scannerQuickBtnsEl = null
+  state.lastQrButtonsSig = ''
   state.dirIconEl = null
   state.dirTextEl = null
   state.distTextEl = null
@@ -2150,6 +2795,13 @@ const installRendererHook = (world: any) => {
     if (state.arrowObject) state.arrowObject.visible = !state.exitReached
     originalRender(renderScene, camera)
 
+    // Leitor de QR sem <video> acessível: captura o canvas logo após a
+    // renderização da câmara (antes do minimapa ser desenhado por cima)
+    if (state.scannerOpen && qrCapturePending && !renderer.getRenderTarget?.()) {
+      qrCapturePending = false
+      qrCanvasReady = captureSourceToQrCanvas(renderer.domElement)
+    }
+
     state.renderingMinimap = true
     try {
       renderMinimapPass(renderer, renderScene, camera, originalRender)
@@ -2237,6 +2889,18 @@ ecs.registerComponent({
     mapa3D: ecs.eid,
     setaAR: ecs.eid,
     grupoBloqueios: ecs.eid,
+
+    // Até 4 pontos de QR code espalhados pela loja (posição + direção)
+    pontoQR1: ecs.eid,
+    nomeQR1: ecs.string,
+    pontoQR2: ecs.eid,
+    nomeQR2: ecs.string,
+    pontoQR3: ecs.eid,
+    nomeQR3: ecs.string,
+    pontoQR4: ecs.eid,
+    nomeQR4: ecs.string,
+    qrAlinharDirecao: ecs.boolean,
+
     alvo1: ecs.eid,
     nomeAlvo1: ecs.string,
     alvo2: ecs.eid,
@@ -2264,6 +2928,11 @@ ecs.registerComponent({
   },
 
   schemaDefaults: {
+    nomeQR1: 'qr1',
+    nomeQR2: 'qr2',
+    nomeQR3: 'qr3',
+    nomeQR4: 'qr4',
+    qrAlinharDirecao: true,
     nomeAlvo1: 'Kinder',
     nomeAlvo2: 'Gucci',
     nomeAlvo3: 'Toblerone',
@@ -2292,6 +2961,23 @@ ecs.registerComponent({
     state.startLocked = false
     state.startTickAt = 0
     state.trackingEverNormal = false
+    state.navYawFix = 0
+    state.pendingCalib = null
+    state.scannerOpen = false
+    state.scannerAutoChecked = false
+    state.navGridVersion = 0
+    state.lastPathGridVersion = -1
+    state.optimizedKeyOrder = []
+    state.lastRawStopsSignature = ''
+    state.routeOptimizedGridVersion = -1
+    state.forceReoptimizeAfterQR = false
+    state.userManuallySelectedStop = false
+    state.lastImageCalibAt = {}
+    qrCapturePending = false
+    qrCanvasReady = false
+    if (typeof (window as any).BarcodeDetector !== 'function') {
+      void loadJsQr()
+    }
     try {
       const cam = component.schema.camara
       if (cam) {
@@ -2339,6 +3025,9 @@ ecs.registerComponent({
   },
 
   remove: (world) => {
+    removeImageTargetListener()
+    stopQrScannerLoop()
+    state.scannerOpen = false
     removeKeyboard()
     removeTrackingListener()
     stopStepListener()
@@ -2353,6 +3042,15 @@ ecs.registerComponent({
       mapa3D,
       setaAR,
       grupoBloqueios,
+      pontoQR1,
+      nomeQR1,
+      pontoQR2,
+      nomeQR2,
+      pontoQR3,
+      nomeQR3,
+      pontoQR4,
+      nomeQR4,
+      qrAlinharDirecao,
       alvo1,
       nomeAlvo1,
       alvo2,
@@ -2387,6 +3085,22 @@ ecs.registerComponent({
     state.arrowEntity = setaAR
     state.blockersGroupEntity = grupoBloqueios
     state.minimapHeight = Math.max(2, alturaMinimap || 12)
+    state.worldRef = world
+    installImageTargetListener(world)
+
+    // Estações de QR code ligadas no Inspector
+    const stations: QrStation[] = []
+    if (pontoQR1) stations.push({index: 0, code: nomeQR1 || 'qr1', label: nomeQR1 || 'QR 1', eid: pontoQR1})
+    if (pontoQR2) stations.push({index: 1, code: nomeQR2 || 'qr2', label: nomeQR2 || 'QR 2', eid: pontoQR2})
+    if (pontoQR3) stations.push({index: 2, code: nomeQR3 || 'qr3', label: nomeQR3 || 'QR 3', eid: pontoQR3})
+    if (pontoQR4) stations.push({index: 3, code: nomeQR4 || 'qr4', label: nomeQR4 || 'QR 4', eid: pontoQR4})
+    state.qrStations = stations
+    syncQrQuickButtons()
+    // Com estações configuradas, o leitor abre automaticamente no arranque
+    if (!state.scannerAutoChecked) {
+      state.scannerAutoChecked = true
+      if (stations.length > 0) openScanner()
+    }
 
     installRendererHook(world)
     capRendererPixelRatio(world.three?.renderer)
@@ -2428,8 +3142,9 @@ ecs.registerComponent({
 
     if (sceneTargets.length === 0 && !alvoSaida) return
 
-    // 2. Construir lista de paragens (produtos do URL ou fallback + Saída no final)
-    const stops: ActiveStop[] = []
+    // 2. Construir lista de paragens (produtos do URL ou fallback + Saída no
+    // final), na ordem otimizada pelo percurso real mais curto
+    const productStops: ActiveStop[] = []
     if (state.urlItems && state.urlItems.length > 0 && sceneTargets.length > 0) {
       state.urlItems.forEach((item, idx) => {
         const searchKey = normalizeKey(item.target || item.brand || '')
@@ -2444,7 +3159,7 @@ ecs.registerComponent({
             )
           }) || sceneTargets[idx % sceneTargets.length]
 
-        stops.push({
+        productStops.push({
           key: `${matched.id}_${idx}`,
           eid: matched.eid,
           brand: item.brand || matched.name,
@@ -2455,7 +3170,7 @@ ecs.registerComponent({
       })
     } else {
       sceneTargets.forEach((t) => {
-        stops.push({
+        productStops.push({
           key: t.id,
           eid: t.eid,
           brand: t.name,
@@ -2466,17 +3181,60 @@ ecs.registerComponent({
       })
     }
 
-    // Acrescenta automaticamente a Saída como destino final do percurso
-    if (alvoSaida) {
-      stops.push({
-        key: 'saida_final',
-        eid: alvoSaida,
-        brand: nomeAlvoSaida || 'Saída',
-        product: 'Dirija-se à saída da loja',
-        image: '',
-        isExit: true,
-      })
+    const exitStop: ActiveStop | null = alvoSaida
+      ? {
+          key: 'saida_final',
+          eid: alvoSaida,
+          brand: nomeAlvoSaida || 'Saída',
+          product: 'Dirija-se à saída da loja',
+          image: '',
+          isExit: true,
+        }
+      : null
+
+    // Otimiza a ordem: quando a lista muda, após uma leitura de QR, ou quando
+    // a grelha fica pronta (desde que ainda não haja check-ins nem escolhas
+    // manuais, para não baralhar o percurso a meio)
+    const rawStopsSig = `${productStops.map((st) => st.key).join('|')}#${exitStop ? exitStop.eid : ''}`
+    const shouldOptimize =
+      state.forceReoptimizeAfterQR ||
+      rawStopsSig !== state.lastRawStopsSignature ||
+      (state.routeOptimizedGridVersion < state.navGridVersion &&
+        !state.userManuallySelectedStop &&
+        state.checkedInKeys.size === 0)
+
+    if (shouldOptimize) {
+      state.forceReoptimizeAfterQR = false
+      state.lastRawStopsSignature = rawStopsSig
+      state.routeOptimizedGridVersion = state.navGridVersion
+      const from: WorldPoint = state.smoothReady
+        ? {x: state.displayPos.x, z: state.displayPos.z}
+        : (state.startPos ? {x: state.startPos.x, z: state.startPos.z} : {x: 0, z: 0})
+      const t0 = performance.now()
+      state.optimizedKeyOrder = optimizeProductStopsOrder(
+        world,
+        state.navGrid,
+        from,
+        productStops,
+        exitStop
+      )
+      console.log('[navegacao-ar] ordem otimizada:', state.optimizedKeyOrder.join(' > '),
+        `(${(performance.now() - t0).toFixed(0)} ms)`)
+      state.selectedStopIndex = 0
+      state.smoothDist = -1
+      state.lastPathStopKey = ''
+      state.lastStopsSignature = ''
+      state.lastRenderedCardKey = ''
     }
+
+    const orderRank = new Map<string, number>()
+    state.optimizedKeyOrder.forEach((k, idx) => orderRank.set(k, idx))
+    const orderedProducts = [...productStops].sort((a, b) => {
+      const ra = orderRank.has(a.key) ? orderRank.get(a.key)! : 999
+      const rb = orderRank.has(b.key) ? orderRank.get(b.key)! : 999
+      return ra - rb
+    })
+    const stops: ActiveStop[] = exitStop ? [...orderedProducts, exitStop] : orderedProducts
 
     state.stops = stops
     syncDropdownOptions()
@@ -2550,11 +3308,37 @@ ecs.registerComponent({
     // arranca/calibra, a posição fica presa ao ponto de partida (a diferença
     // é guardada como offset). Fixa-se quando o tracking fica "normal", ao fim
     // de START_LOCK_MAX_MS, ou logo que se usem as teclas no simulador.
+    // 4-Q. Calibração por QR code: a posição atual passa a ser a da estação
+    // (e a direção, se qrAlinharDirecao), ajustando a transformação
+    // tracking -> mapa.
+    if (state.pendingCalib) {
+      const c = state.pendingCalib
+      state.pendingCalib = null
+      if (c.yaw != null && qrAlinharDirecao !== false) {
+        state.navYawFix = normalizeAngle(c.yaw - Math.atan2(rawFx, rawFz))
+      }
+      const r = rotateY(rawX, rawZ, state.navYawFix)
+      state.startOffset = {x: c.x - r.x, z: c.z - r.z}
+      state.startLocked = true
+      state.pdrReady = false
+      state.smoothReady = false
+      state.lastPathStopKey = ''
+      state.routeVisualDirty = true
+      // Nova posição conhecida: volta a otimizar a ordem (se ainda não houve
+      // check-ins nem escolhas manuais)
+      if (state.checkedInKeys.size === 0 && !state.userManuallySelectedStop) {
+        state.forceReoptimizeAfterQR = true
+      }
+      console.log('[navegacao-ar] calibrado em', c.label, c.x.toFixed(2), c.z.toFixed(2),
+        'rumo', ((state.navYawFix * 180) / Math.PI).toFixed(1) + '°')
+    }
+
     if (!state.startTickAt) state.startTickAt = now
     if (state.startPos && !state.startLocked) {
       const anyKey = !!(keys.w || keys.a || keys.s || keys.d || keys.q || keys.e ||
         keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
-      state.startOffset = {x: state.startPos.x - rawX, z: state.startPos.z - rawZ}
+      const r0 = rotateY(rawX, rawZ, state.navYawFix)
+      state.startOffset = {x: state.startPos.x - r0.x, z: state.startPos.z - r0.z}
       const settled = now - state.startTickAt >= START_SETTLE_MS
       if (anyKey || (settled && (state.trackingEverNormal || now - state.startTickAt >= START_LOCK_MAX_MS))) {
         state.startLocked = true
@@ -2562,8 +3346,14 @@ ecs.registerComponent({
           state.startOffset.x.toFixed(2), state.startOffset.z.toFixed(2))
       }
     }
-    rawX += state.startOffset.x
-    rawZ += state.startOffset.z
+    {
+      const r = rotateY(rawX, rawZ, state.navYawFix)
+      rawX = r.x + state.startOffset.x
+      rawZ = r.z + state.startOffset.z
+      const d = rotateY(rawFx, rawFz, state.navYawFix)
+      rawFx = d.x
+      rawFz = d.z
+    }
 
     state.stepThreshold = Math.max(0.15, sensibilidadePasso || 0.6)
 
@@ -2592,15 +3382,17 @@ ecs.registerComponent({
       const keyMove = !!(keys.w || keys.a || keys.s || keys.d ||
         keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
       if (keyMove) {
-        state.pdrPos.x += rawX - state.pdrLastCam.x
-        state.pdrPos.z += rawZ - state.pdrLastCam.z
+        moveWithCollision(state.pdrPos, rawX - state.pdrLastCam.x, rawZ - state.pdrLastCam.z)
       }
       state.pdrLastCam = {x: rawX, z: rawZ}
 
       if (state.pendingSteps > 0) {
         const stepLen = Math.max(0.3, comprimentoPasso || 0.7)
-        state.pdrPos.x += rawFx * stepLen * state.pendingSteps
-        state.pdrPos.z += rawFz * stepLen * state.pendingSteps
+        moveWithCollision(
+          state.pdrPos,
+          rawFx * stepLen * state.pendingSteps,
+          rawFz * stepLen * state.pendingSteps
+        )
         state.pendingSteps = 0
         updateStepUi()
       }
@@ -2674,10 +3466,12 @@ ecs.registerComponent({
 
     if (
       stopKey !== state.lastPathStopKey ||
-      now - state.lastPathCalcTime > REPATH_INTERVAL_MS ||
-      offRoute > OFF_ROUTE_REPATH
+      state.lastPathGridVersion !== state.navGridVersion ||
+      state.currentWaypoints.length < 2 ||
+      (offRoute > OFF_ROUTE_REPATH && now - state.lastPathCalcTime > OFF_ROUTE_COOLDOWN_MS)
     ) {
       state.lastPathStopKey = stopKey
+      state.lastPathGridVersion = state.navGridVersion
       state.lastPathCalcTime = now
 
       const pathResult = computePathAStar(
@@ -2729,9 +3523,11 @@ ecs.registerComponent({
       const horizDist = distFront * Math.cos(state.smoothPitch)
       const vertDist = distFront * Math.sin(state.smoothPitch)
 
-      state.smoothArrowPos.x = camRealX + fx * horizDist
+      // fx/fz estão no referencial do mapa; a seta é desenhada no do tracking
+      const arDir = rotateY(fx, fz, -state.navYawFix)
+      state.smoothArrowPos.x = camRealX + arDir.x * horizDist
       state.smoothArrowPos.y += (camY + vertDist + yOffset - state.smoothArrowPos.y) * posAlpha
-      state.smoothArrowPos.z = camRealZ + fz * horizDist
+      state.smoothArrowPos.z = camRealZ + arDir.z * horizDist
 
 
       // A direção é medida a partir da câmara (origem do caminho A*), não da
@@ -2753,7 +3549,7 @@ ecs.registerComponent({
       // direção legível mesmo quando a seta é vista de trás.
       const pulseAmp = pulsarSeta ?? 0.08
       const pulse = pulseAmp > 0 ? Math.sin((now / 1000) * Math.PI * 2 * 0.9) * pulseAmp : 0
-      const arYaw = state.smoothYaw
+      const arYaw = normalizeAngle(state.smoothYaw - state.navYawFix)
       ecs.Position.set(world, setaAR, {
         x: state.smoothArrowPos.x + Math.sin(arYaw) * pulse,
         y: state.smoothArrowPos.y,

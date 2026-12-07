@@ -78,6 +78,7 @@ const config = {
     compress: true,
     hot: true,
     liveReload: false,
+    allowedHosts: 'all',
     headers: {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, PATCH, OPTIONS',
@@ -97,6 +98,10 @@ module.exports = (_, argv) => {
   if (argv.mode === 'development') {
     return {
       ...config,
+      output: {
+        ...config.output,
+        publicPath: '/',
+      },
       plugins: [
         ...config.plugins,
         createDev8Plugin({src: './external/dev8/dev8.js'}),
