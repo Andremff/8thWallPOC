@@ -218,6 +218,13 @@ const state = {
   urlBack: '', // link de regresso ao carrinho do site (#data -> urlBack)
   warnedUnmatched: new Set<string>(),
   backBtnEl: null as HTMLButtonElement | null,
+  topBackBtnEl: null as HTMLButtonElement | null, // botão "voltar" persistente (topo esquerdo)
+
+  // Botão "Validar e sair" (saltar para a saída) + confirmação
+  exitSkipped: false, // o utilizador confirmou "Sim": o botão deixa de aparecer
+  skipExitBtnEl: null as HTMLButtonElement | null,
+  skipExitConfirmEl: null as HTMLDivElement | null,
+  skipExitBtnShown: false,
   stops: [] as ActiveStop[],
   selectedStopIndex: 0,
   checkedInKeys: new Set<string>(),
@@ -277,10 +284,18 @@ const readHashData = (): any | null => {
   }
 }
 
+const hasUrlBack = () => /^https?:\/\//i.test(state.urlBack)
+
+const goBackToCart = () => {
+  if (hasUrlBack()) window.location.href = state.urlBack
+}
+
+// Botões que levam ao carrinho do site: só aparecem se o URL trouxer urlBack.
+// Sem o botão do topo, a barra de navegação ocupa a largura toda (flex).
 const updateBackButton = () => {
-  if (state.backBtnEl) {
-    state.backBtnEl.style.display = /^https?:\/\//i.test(state.urlBack) ? 'block' : 'none'
-  }
+  const show = hasUrlBack()
+  if (state.backBtnEl) state.backBtnEl.style.display = show ? 'block' : 'none'
+  if (state.topBackBtnEl) state.topBackBtnEl.style.display = show ? 'flex' : 'none'
 }
 
 // O site pode atualizar o #data sem recarregar a página: volta a ler o carrinho
@@ -1782,6 +1797,43 @@ const hideOverlays = () => {
   if (state.exitOverlayEl) state.exitOverlayEl.style.display = 'none'
 }
 
+// "Validar e sair": visível enquanto houver uma Saída configurada, o destino
+// atual não for a Saída e o utilizador ainda não tiver confirmado a saída.
+const updateSkipExitButton = () => {
+  const active = state.stops[state.selectedStopIndex]
+  const hasExit = state.stops.some((st) => st.isExit)
+  const show =
+    hasExit &&
+    !!active &&
+    !active.isExit &&
+    !state.exitSkipped &&
+    !state.exitReached &&
+    !state.awaitingStartCalib &&
+    !state.scannerOpen
+  if (show === state.skipExitBtnShown) return
+  state.skipExitBtnShown = show
+  if (state.skipExitBtnEl) state.skipExitBtnEl.style.display = show ? 'inline-flex' : 'none'
+  if (!show && state.skipExitConfirmEl) state.skipExitConfirmEl.style.display = 'none'
+}
+
+const showSkipExitConfirm = () => {
+  if (state.skipExitConfirmEl) state.skipExitConfirmEl.style.display = 'flex'
+}
+
+const hideSkipExitConfirm = () => {
+  if (state.skipExitConfirmEl) state.skipExitConfirmEl.style.display = 'none'
+}
+
+// "Sim": salta diretamente para a Saída; o botão não volta a aparecer
+const confirmSkipToExit = () => {
+  hideSkipExitConfirm()
+  const exitIdx = state.stops.findIndex((st) => st.isExit)
+  if (exitIdx === -1) return
+  state.exitSkipped = true
+  selectStop(exitIdx, true)
+  updateSkipExitButton()
+}
+
 const showProductCheckinTicket = (stop: ActiveStop) => {
   if (!state.checkinOverlayEl || !state.checkinProductEl || !state.checkinNextBtnEl) return
 
@@ -1837,8 +1889,12 @@ const updateCheckinAutoDismiss = (world: any, camX: number, camZ: number, now: n
   }
 }
 
+let exitSpacingSync: (() => void) | null = null
+
 const showExitFinishedModal = () => {
   hideCheckinTicket()
+  updateBackButton()
+  exitSpacingSync?.()
   if (state.exitOverlayEl) state.exitOverlayEl.style.display = 'flex'
 }
 
@@ -1862,6 +1918,8 @@ const selectStop = (index: number, isManual = false) => {
 const resetExperience = () => {
   state.checkedInKeys.clear()
   state.exitReached = false
+  state.exitSkipped = false
+  hideSkipExitConfirm()
   state.lastStopsSignature = ''
   state.lastRenderedCardKey = ''
   state.userManuallySelectedStop = false
@@ -1870,6 +1928,13 @@ const resetExperience = () => {
   state.forceReoptimizeAfterQR = true
   selectStop(0)
   syncDropdownOptions()
+
+  // Recomeça no leitor de QR code (ecrã inicial), como no arranque: a
+  // navegação fica em espera até ser lido um QR
+  if (state.qrStations.length > 0) {
+    state.awaitingStartCalib = true
+    openScanner(true)
+  }
 }
 
 const syncDropdownOptions = () => {
@@ -1996,10 +2061,48 @@ const createUI = () => {
     gap: 8px;
   `
 
+  // Linha do topo: botão "voltar ao carrinho" + barra de navegação
+  const topRow = document.createElement('div')
+  topRow.style.cssText = `
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  `
+  state.topBackBtnEl = document.createElement('button')
+  state.topBackBtnEl.type = 'button'
+  state.topBackBtnEl.title = 'Voltar ao carrinho'
+  state.topBackBtnEl.setAttribute('aria-label', 'Voltar ao carrinho')
+  state.topBackBtnEl.style.cssText = `
+    display: none;
+    flex-shrink: 0;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    align-items: center;
+    justify-content: center;
+    background: rgba(16, 18, 22, 0.92);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    pointer-events: auto;
+    cursor: pointer;
+    touch-action: manipulation;
+  `
+  state.topBackBtnEl.innerHTML = `
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"
+      stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M19 12H5"/>
+      <path d="M11 6l-6 6 6 6"/>
+    </svg>
+  `
+  state.topBackBtnEl.addEventListener('click', goBackToCart)
+
   // 1. Barra de navegação (direção + distância real pelo corredor)
   const topBar = document.createElement('div')
   topBar.style.cssText = `
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     box-sizing: border-box;
     display: flex;
     align-items: center;
@@ -2055,6 +2158,7 @@ const createUI = () => {
   distPill.appendChild(state.distTextEl)
 
   topBar.append(leftGroup, distPill)
+  topRow.append(state.topBackBtnEl, topBar)
 
   // 2. Barra dropdown compacta logo por baixo da barra de navegação
   const compactDropdownWrap = document.createElement('div')
@@ -2181,7 +2285,7 @@ const createUI = () => {
   `
 
   topStack.append(
-    topBar,
+    topRow,
     subRow,
     state.toastEl,
     state.trackingBannerEl,
@@ -2209,53 +2313,62 @@ const createUI = () => {
     color: #ffffff;
   `
 
-  // Passo 1: cartão inicial "Localizar na Loja". O toque no botão serve
-  // também para pedir os sensores de movimento (obrigatório no iOS).
+  // Passo 1: ecrã inicial a preto "Tudo pronto para a tua experiência em
+  // Realidade Aumentada". O toque no botão serve também para pedir os
+  // sensores de movimento (obrigatório no iOS).
   state.scannerStep1El = document.createElement('div')
   state.scannerStep1El.style.cssText = `
     display: none;
-    width: 100%;
-    max-width: 340px;
+    position: fixed;
+    inset: 0;
+    z-index: 1;
     box-sizing: border-box;
-    padding: 24px 20px;
-    border-radius: 22px;
-    background: rgba(16, 18, 22, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 0 14px;
+    background: #000000;
     flex-direction: column;
     align-items: center;
+    justify-content: center;
     text-align: center;
-    gap: 12px;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
   `
   const step1Icon = document.createElement('div')
+  step1Icon.setAttribute('aria-hidden', 'true')
   step1Icon.innerHTML = `
-    <svg width="52" height="52" viewBox="0 0 24 24" fill="none">
-      <rect x="3" y="3" width="7" height="7" rx="1.5" stroke="#f5c518" stroke-width="2"/>
-      <rect x="14" y="3" width="7" height="7" rx="1.5" stroke="#f5c518" stroke-width="2"/>
-      <rect x="3" y="14" width="7" height="7" rx="1.5" stroke="#f5c518" stroke-width="2"/>
-      <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" fill="#f5c518"/>
+    <svg width="64" height="64" viewBox="0 0 64 64" fill="none"
+      stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 18V12a6 6 0 0 1 6-6h6"/>
+      <path d="M46 6h6a6 6 0 0 1 6 6v6"/>
+      <path d="M58 46v6a6 6 0 0 1-6 6h-6"/>
+      <path d="M18 58h-6a6 6 0 0 1-6-6v-6"/>
+      <path d="M32 50s-11-11.2-11-20a11 11 0 0 1 22 0c0 8.8-11 20-11 20z"/>
+      <circle cx="32" cy="30" r="4"/>
     </svg>
   `
   const step1Title = document.createElement('div')
-  step1Title.textContent = 'Localizar na Loja'
-  step1Title.style.cssText = 'font-size: 20px; font-weight: 800;'
-  const step1Desc = document.createElement('div')
-  step1Desc.textContent =
-    'Leia o QR Code mais próximo uma única vez para iniciar o percurso otimizado até aos seus produtos.'
-  step1Desc.style.cssText = 'font-size: 14px; color: #cbd5e1; line-height: 1.4;'
+  step1Title.innerHTML = 'Tudo pronto para<br>a tua experiência em<br>Realidade Aumentada'
+  step1Title.style.cssText = `
+    margin-top: 72px;
+    color: #ffffff;
+    font-size: 19px;
+    font-weight: 300;
+    line-height: 1.35;
+    letter-spacing: 0.01em;
+  `
   const startBtn = document.createElement('button')
   startBtn.type = 'button'
-  startBtn.textContent = 'Ler QR Code e Iniciar'
+  startBtn.textContent = 'Começar a navegação'
   startBtn.style.cssText = `
     width: 100%;
-    margin-top: 4px;
-    padding: 13px 18px;
+    max-width: 420px;
+    margin-top: 56px;
+    padding: 11px 18px;
     border: 0;
-    border-radius: 14px;
-    background: #f5c518;
-    color: #111111;
-    font-size: 15px;
-    font-weight: 800;
+    border-radius: 999px;
+    background: #f9d71c;
+    color: #1a1a1a;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 400;
+    letter-spacing: 0.01em;
     cursor: pointer;
     touch-action: manipulation;
   `
@@ -2263,7 +2376,7 @@ const createUI = () => {
     if (state.stepPermissionNeeded) requestStepPermission()
     showScannerViewfinder()
   })
-  state.scannerStep1El.append(step1Icon, step1Title, step1Desc, startBtn)
+  state.scannerStep1El.append(step1Icon, step1Title, startBtn)
 
   // Passo 2: mira transparente sobre a câmara + botões das estações
   state.scannerStep2El = document.createElement('div')
@@ -2410,101 +2523,109 @@ const createUI = () => {
 
   root.appendChild(state.checkinOverlayEl)
 
-  // 4. Mensagem Final ao chegar à Saída
+  // 4. Ecrã final ao chegar à Saída: "O teu percurso termina aqui."
+  // Fundo preto sólido (como o ecrã inicial), com o botão de pagamento
+  // (regressa ao carrinho do site, urlBack) e um botão para recomeçar.
   state.exitOverlayEl = document.createElement('div')
   state.exitOverlayEl.style.cssText = `
     display: none;
-    position: absolute;
-    top: 36%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    width: calc(100% - 44px);
-    max-width: 340px;
+    position: fixed;
+    inset: 0;
+    z-index: 9996;
     box-sizing: border-box;
+    padding: 0 14px;
+    background: #000000;
     flex-direction: column;
     align-items: center;
+    justify-content: center;
     text-align: center;
-    gap: 10px;
-    padding: 22px 24px;
-    border-radius: 22px;
-    background: rgba(15, 23, 42, 0.96);
-    border: 2px solid #22c55e;
     color: #ffffff;
-    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.55);
-    backdrop-filter: blur(10px);
     pointer-events: auto;
   `
 
   const exitIcon = document.createElement('div')
+  exitIcon.setAttribute('aria-hidden', 'true')
   exitIcon.innerHTML = `
-    <svg width="56" height="56" viewBox="0 0 56 56" fill="none">
-      <circle cx="28" cy="28" r="26" fill="#22c55e"/>
-      <path d="M17 29.5L24.5 37L39.5 20.5" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <svg width="44" height="52" viewBox="0 0 44 52" fill="none"
+      stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M22 49S3 31.5 3 20.5a19 19 0 0 1 38 0C41 31.5 22 49 22 49z"/>
+      <path d="M14 21l5.5 5.5L30 16"/>
     </svg>
   `
 
-  const exitBadge = document.createElement('div')
-  exitBadge.textContent = 'SAÍDA'
-  exitBadge.style.cssText = `
-    font-size: 12px;
+  const exitTitle = document.createElement('div')
+  exitTitle.innerHTML = 'O teu percurso<br>termina aqui.'
+  exitTitle.style.cssText = `
+    margin-top: 28px;
+    font-size: 19px;
     font-weight: 800;
-    letter-spacing: 0.14em;
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.16);
-    padding: 4px 12px;
-    border-radius: 999px;
+    line-height: 1.3;
   `
 
-  const exitTitle = document.createElement('div')
-  exitTitle.textContent = 'Chegou ao fim da sua experiência!'
-  exitTitle.style.cssText = 'font-size: 20px; font-weight: 800; line-height: 1.25;'
-
   const exitSubtitle = document.createElement('div')
-  exitSubtitle.textContent = 'Obrigado pela sua visita. Volte sempre!'
-  exitSubtitle.style.cssText = 'font-size: 14px; color: #cbd5e1; margin-bottom: 4px;'
+  exitSubtitle.innerHTML = 'Procede ao pagamento<br>para receberes o QR<br>Code de saída.'
+  exitSubtitle.style.cssText = `
+    margin-top: 26px;
+    font-size: 19px;
+    font-weight: 300;
+    line-height: 1.35;
+    letter-spacing: 0.01em;
+  `
 
-  const exitRestartBtn = document.createElement('button')
-  exitRestartBtn.type = 'button'
-  exitRestartBtn.textContent = 'Recomeçar Experiência'
-  exitRestartBtn.style.cssText = `
+  const pillBase = `
     width: 100%;
-    padding: 11px 16px;
-    border: 0;
-    border-radius: 12px;
-    background: #22c55e;
-    color: #ffffff;
+    max-width: 420px;
+    padding: 11px 18px;
+    border-radius: 999px;
+    font-family: inherit;
     font-size: 14px;
-    font-weight: 800;
+    letter-spacing: 0.01em;
     cursor: pointer;
     touch-action: manipulation;
+  `
+
+  // "Pagar agora": regressa ao carrinho indicado no URL (#data -> urlBack).
+  // Só aparece se o URL trouxer um link http(s) válido.
+  state.backBtnEl = document.createElement('button')
+  state.backBtnEl.type = 'button'
+  state.backBtnEl.textContent = 'Pagar agora'
+  state.backBtnEl.style.cssText = `
+    ${pillBase}
+    display: none;
+    margin-top: 56px;
+    border: 0;
+    background: #f9d71c;
+    color: #1a1a1a;
+    font-weight: 400;
+  `
+  state.backBtnEl.addEventListener('click', goBackToCart)
+
+  // Botão secundário: recomeça no leitor de QR code
+  const exitRestartBtn = document.createElement('button')
+  exitRestartBtn.type = 'button'
+  exitRestartBtn.textContent = 'Recomeçar experiência'
+  exitRestartBtn.style.cssText = `
+    ${pillBase}
+    margin-top: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    background: transparent;
+    color: #ffffff;
+    font-weight: 400;
   `
   exitRestartBtn.addEventListener('click', () => {
     resetExperience()
   })
 
-  // Regressar ao carrinho do site (só se o URL trouxer urlBack)
-  state.backBtnEl = document.createElement('button')
-  state.backBtnEl.type = 'button'
-  state.backBtnEl.textContent = 'Voltar ao Carrinho'
-  state.backBtnEl.style.cssText = `
-    display: none;
-    width: 100%;
-    padding: 11px 16px;
-    border: 1px solid rgba(255, 255, 255, 0.3);
-    border-radius: 12px;
-    background: transparent;
-    color: #ffffff;
-    font-size: 14px;
-    font-weight: 800;
-    cursor: pointer;
-    touch-action: manipulation;
-  `
-  state.backBtnEl.addEventListener('click', () => {
-    if (/^https?:\/\//i.test(state.urlBack)) window.location.href = state.urlBack
-  })
+  // Sem link de pagamento, o botão de recomeçar ocupa o lugar principal
+  const syncExitSpacing = () => {
+    exitRestartBtn.style.marginTop =
+      state.backBtnEl && state.backBtnEl.style.display !== 'none' ? '12px' : '56px'
+  }
   updateBackButton()
+  syncExitSpacing()
+  exitSpacingSync = syncExitSpacing
 
-  state.exitOverlayEl.append(exitIcon, exitBadge, exitTitle, exitSubtitle, exitRestartBtn, state.backBtnEl)
+  state.exitOverlayEl.append(exitIcon, exitTitle, exitSubtitle, state.backBtnEl, exitRestartBtn)
   root.appendChild(state.exitOverlayEl)
 
   // 5. Barra de Produto Atual acima do minimapa
@@ -2660,7 +2781,117 @@ const createUI = () => {
     </svg>
   `
   minimapFrame.appendChild(userPin)
+
+  // Botão "Validar e sair" na parte de baixo do minimapa
+  state.skipExitBtnEl = document.createElement('button')
+  state.skipExitBtnEl.type = 'button'
+  state.skipExitBtnEl.style.cssText = `
+    display: none;
+    position: absolute;
+    left: 50%;
+    bottom: max(14px, env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    z-index: 3;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 18px;
+    border: 0;
+    border-radius: 999px;
+    background: rgba(28, 28, 30, 0.92);
+    color: #ffffff;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 400;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    pointer-events: auto;
+    cursor: pointer;
+    touch-action: manipulation;
+  `
+  state.skipExitBtnEl.innerHTML = `
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"
+      stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M14 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8"/>
+      <path d="M10 12h10"/>
+      <path d="M17 8l4 4-4 4"/>
+    </svg>
+    <span>Validar e sair</span>
+  `
+  state.skipExitBtnEl.addEventListener('click', showSkipExitConfirm)
+  minimapFrame.appendChild(state.skipExitBtnEl)
   root.appendChild(minimapFrame)
+
+  // Confirmação: fundo preto sólido (como os ecrãs inicial e final)
+  state.skipExitConfirmEl = document.createElement('div')
+  state.skipExitConfirmEl.style.cssText = `
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 9996;
+    box-sizing: border-box;
+    padding: 0 14px;
+    background: #000000;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    color: #ffffff;
+    pointer-events: auto;
+  `
+  const confirmIcon = document.createElement('div')
+  confirmIcon.setAttribute('aria-hidden', 'true')
+  confirmIcon.innerHTML = `
+    <svg width="40" height="40" viewBox="0 0 40 40" fill="none"
+      stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 5h5l4.5 19h19L35 11H11"/>
+      <path d="M13 17h21"/>
+      <circle cx="15" cy="32" r="2.5"/>
+      <circle cx="29" cy="32" r="2.5"/>
+    </svg>
+  `
+  const confirmText1 = document.createElement('div')
+  confirmText1.innerHTML = 'Ainda não passou por<br>todos os produtos<br>indicados.'
+  confirmText1.style.cssText = `
+    margin-top: 28px;
+    font-size: 19px;
+    font-weight: 300;
+    line-height: 1.35;
+    letter-spacing: 0.01em;
+  `
+  const confirmText2 = document.createElement('div')
+  confirmText2.innerHTML = 'Tem a certeza que<br>quer sair da loja?'
+  confirmText2.style.cssText = `
+    margin-top: 24px;
+    font-size: 19px;
+    font-weight: 300;
+    line-height: 1.35;
+    letter-spacing: 0.01em;
+  `
+  const confirmPill = `
+    width: 100%;
+    max-width: 420px;
+    padding: 11px 18px;
+    border: 0;
+    border-radius: 999px;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 400;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    touch-action: manipulation;
+  `
+  const confirmYes = document.createElement('button')
+  confirmYes.type = 'button'
+  confirmYes.textContent = 'Sim'
+  confirmYes.style.cssText = `${confirmPill} margin-top: 48px; background: #f9d71c; color: #1a1a1a;`
+  confirmYes.addEventListener('click', confirmSkipToExit)
+  const confirmNo = document.createElement('button')
+  confirmNo.type = 'button'
+  confirmNo.textContent = 'Não'
+  confirmNo.style.cssText = `${confirmPill} margin-top: 12px; background: #f2f2f2; color: #1a1a1a;`
+  confirmNo.addEventListener('click', hideSkipExitConfirm)
+  state.skipExitConfirmEl.append(confirmIcon, confirmText1, confirmText2, confirmYes, confirmNo)
+  root.appendChild(state.skipExitConfirmEl)
 
   document.body.appendChild(root)
 }
@@ -2697,6 +2928,10 @@ const removeUI = () => {
   state.checkinStopEid = 0
   state.exitOverlayEl = null
   state.backBtnEl = null
+  state.topBackBtnEl = null
+  state.skipExitBtnEl = null
+  state.skipExitConfirmEl = null
+  state.skipExitBtnShown = false
   state.lastStopsSignature = ''
   state.lastRenderedCardKey = ''
   state.currentDirMode = ''
@@ -2939,29 +3174,42 @@ const installRendererHook = (world: any) => {
     // tracking. Só durante a renderização AR, o modelo é colocado na posição
     // equivalente no referencial do tracking (o minimapa continua a vê-lo no
     // sítio do editor).
+    // O deslocamento é aplicado como diferença em relação à posição atual no
+    // mundo, e funciona quer o objeto use position (matrixAutoUpdate) quer o
+    // motor lhe escreva a matriz diretamente (matrixAutoUpdate = false; nesse
+    // caso alterar position não tinha efeito e o modelo ficava no sítio do
+    // editor, ex.: depois de recomeçar a experiência noutro ponto da loja).
     let shiftedTarget: any = null
-    let savedTX = 0
-    let savedTZ = 0
+    let shiftDX = 0
+    let shiftDZ = 0
+    const applyTargetShift = (obj: any, dx: number, dz: number) => {
+      if (obj.matrixAutoUpdate !== false) {
+        obj.position.x += dx
+        obj.position.z += dz
+      } else {
+        obj.matrix.elements[12] += dx
+        obj.matrix.elements[14] += dz
+      }
+      obj.updateMatrixWorld?.(true)
+    }
     const tPose = state.arTargetPose
     if (tPose) {
       const tObj = world.three?.entityToObject?.get(tPose.eid)
-      if (tObj) {
-        shiftedTarget = tObj
-        savedTX = tObj.position.x
-        savedTZ = tObj.position.z
-        tObj.position.x = tPose.x
-        tObj.position.z = tPose.z
+      if (tObj && tObj.matrixWorld && tObj.position?.clone) {
         tObj.updateMatrixWorld?.(true)
+        const wp = tObj.position.clone().setFromMatrixPosition(tObj.matrixWorld)
+        shiftDX = tPose.x - wp.x
+        shiftDZ = tPose.z - wp.z
+        if (Math.abs(shiftDX) > 1e-4 || Math.abs(shiftDZ) > 1e-4) {
+          shiftedTarget = tObj
+          applyTargetShift(tObj, shiftDX, shiftDZ)
+        }
       }
     }
     try {
       originalRender(renderScene, camera)
     } finally {
-      if (shiftedTarget) {
-        shiftedTarget.position.x = savedTX
-        shiftedTarget.position.z = savedTZ
-        shiftedTarget.updateMatrixWorld?.(true)
-      }
+      if (shiftedTarget) applyTargetShift(shiftedTarget, -shiftDX, -shiftDZ)
     }
 
     // Leitor de QR sem <video> acessível: captura o canvas logo após a
@@ -3141,6 +3389,7 @@ ecs.registerComponent({
     state.awaitingStartCalib = false
     state.targetBaseQuat.clear()
     state.arTargetPose = null
+    state.exitSkipped = false
     state.navGridVersion = 0
     state.lastPathGridVersion = -1
     state.optimizedKeyOrder = []
@@ -3435,6 +3684,7 @@ ecs.registerComponent({
     syncDropdownOptions()
 
     const activeStop = stops[state.selectedStopIndex] || stops[0]
+    updateSkipExitButton()
 
     // Mostra apenas o modelo 3D do ponto alvo atualmente ativo (produto ou saída)
     sceneTargets.forEach((t) => {
