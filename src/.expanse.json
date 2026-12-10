@@ -344,7 +344,9 @@
             },
             "pulsarSeta": 0,
             "modoPassos": true,
-            "offsetRotacaoAlvo": 180
+            "offsetRotacaoAlvo": 180,
+            "comprimentoPasso": 0.6,
+            "sensibilidadePasso": 0.5
           }
         }
       },
@@ -431,9 +433,9 @@
         0.034440793861688024
       ],
       "scale": [
-        2.3000000000000065,
-        2.299999999999994,
-        2.3000000000000065
+        1.4,
+        1.3999999999999924,
+        1.4
       ],
       "geometry": null,
       "material": null,
