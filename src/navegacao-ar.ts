@@ -244,6 +244,8 @@ const state = {
 
   // Rotação original (do editor) de cada modelo de alvo, para os virar para o utilizador
   targetBaseQuat: new Map<any, {x: number, y: number, z: number, w: number}>(),
+  // Posição do modelo do alvo ativo no referencial do tracking (vista AR)
+  arTargetPose: null as null | {eid: any, x: number, z: number},
 
   // Mensagem final de Saída
   exitOverlayEl: null as HTMLDivElement | null,
@@ -2857,7 +2859,35 @@ const installRendererHook = (world: any) => {
     if (state.arrowObject) {
       state.arrowObject.visible = !state.exitReached && !state.scannerOpen && !state.awaitingStartCalib
     }
-    originalRender(renderScene, camera)
+
+    // O modelo do alvo está no referencial do mapa; a câmara AR está no do
+    // tracking. Só durante a renderização AR, o modelo é colocado na posição
+    // equivalente no referencial do tracking (o minimapa continua a vê-lo no
+    // sítio do editor).
+    let shiftedTarget: any = null
+    let savedTX = 0
+    let savedTZ = 0
+    const tPose = state.arTargetPose
+    if (tPose) {
+      const tObj = world.three?.entityToObject?.get(tPose.eid)
+      if (tObj) {
+        shiftedTarget = tObj
+        savedTX = tObj.position.x
+        savedTZ = tObj.position.z
+        tObj.position.x = tPose.x
+        tObj.position.z = tPose.z
+        tObj.updateMatrixWorld?.(true)
+      }
+    }
+    try {
+      originalRender(renderScene, camera)
+    } finally {
+      if (shiftedTarget) {
+        shiftedTarget.position.x = savedTX
+        shiftedTarget.position.z = savedTZ
+        shiftedTarget.updateMatrixWorld?.(true)
+      }
+    }
 
     // Leitor de QR sem <video> acessível: captura o canvas logo após a
     // renderização da câmara (antes do minimapa ser desenhado por cima)
@@ -3035,6 +3065,7 @@ ecs.registerComponent({
     state.scannerAutoChecked = false
     state.awaitingStartCalib = false
     state.targetBaseQuat.clear()
+    state.arTargetPose = null
     state.navGridVersion = 0
     state.lastPathGridVersion = -1
     state.optimizedKeyOrder = []
@@ -3586,6 +3617,23 @@ ecs.registerComponent({
 
     const nextTurnPoint = getSteeringWaypoint(remainingPath, 1.45)
 
+    // 5a. Posição do modelo do alvo na vista AR: o vetor utilizador -> alvo no
+    // mapa é convertido para o referencial do tracking e somado à câmara real.
+    // Em modo SLAM usa-se a posição não suavizada (mapeamento rígido, sem
+    // atraso); no modo passos a suavizada (evita saltos a cada passo).
+    let arTX = targetPos.x
+    let arTZ = targetPos.z
+    if (activeStop?.eid) {
+      const navX = stepMode ? camX : fltX
+      const navZ = stepMode ? camZ : fltZ
+      const d = rotateY(targetPos.x - navX, targetPos.z - navZ, -state.navYawFix)
+      arTX = camRealX + d.x
+      arTZ = camRealZ + d.z
+      state.arTargetPose = {eid: activeStop.eid, x: arTX, z: arTZ}
+    } else {
+      state.arTargetPose = null
+    }
+
     // 5b. Modelo do alvo virado para o utilizador (só em torno do eixo Y, fica
     // na vertical). A rotação do editor é mantida como base: o modelo roda
     // sobre si mesmo para que a sua frente (+Z, ajustável com
@@ -3597,10 +3645,8 @@ ecs.registerComponent({
         state.targetBaseQuat.set(eid, {x: q0.x, y: q0.y, z: q0.z, w: q0.w})
       }
       const base = state.targetBaseQuat.get(eid)!
-      const tp = ecs.math.vec3.zero()
-      world.transform.getWorldPosition(eid, tp)
-      const toCamX = camRealX - tp.x
-      const toCamZ = camRealZ - tp.z
+      const toCamX = camRealX - arTX
+      const toCamZ = camRealZ - arTZ
       if (Math.hypot(toCamX, toCamZ) > 0.05) {
         const yaw = Math.atan2(toCamX, toCamZ) + ((offsetRotacaoAlvo || 0) * Math.PI) / 180
         const hy = Math.sin(yaw / 2)
