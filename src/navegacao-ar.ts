@@ -2813,19 +2813,20 @@ const createUI = () => {
     display: none;
     position: absolute;
     left: 50%;
-    bottom: max(14px, env(safe-area-inset-bottom));
+    bottom: max(6px, env(safe-area-inset-bottom));
     transform: translateX(-50%);
     z-index: 3;
     align-items: center;
-    gap: 8px;
-    padding: 9px 18px;
+    gap: 6px;
+    padding: 5px 14px;
     border: 0;
     border-radius: 999px;
     background: rgba(28, 28, 30, 0.92);
     color: #ffffff;
     font-family: inherit;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 400;
+    line-height: 1.2;
     white-space: nowrap;
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
     pointer-events: auto;
@@ -2833,7 +2834,7 @@ const createUI = () => {
     touch-action: manipulation;
   `
   state.skipExitBtnEl.innerHTML = `
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"
       stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M14 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8"/>
       <path d="M10 12h10"/>
