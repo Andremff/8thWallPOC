@@ -28,6 +28,15 @@ const OFF_ROUTE_REPATH = 1.8 // m: só recalcula a rota se sair mesmo do corredo
 const OFF_ROUTE_COOLDOWN_MS = 800
 const QR_SCAN_INTERVAL_MS = 250
 
+// Modo híbrido (SLAM + contagem de passos)
+const HYB_FRAME_JUMP = 0.5 // m num só frame: salto de relocalização do SLAM (ignorado)
+const HYB_CONFIRM_WINDOW_MS = 800 // janela usada para confirmar que houve deslocação real
+const HYB_MIN_RECENT_MOVE = 0.2 // m na janela: abaixo disto o "passo" é abanar no sítio
+const HYB_MIN_SCALE = 0.6 // distância por passo limitada a [0.6, 1.5] x comprimentoPasso
+const HYB_MAX_SCALE = 1.5
+const HYB_IDLE_MS = 1500 // sem passos há mais do que isto: o utilizador está parado
+const HYB_NO_STEP_ACCEPT = 1.2 // m em HYB_IDLE_MS sem passos: aceita (passos não detetados)
+
 type DirectionMode = 'arrived' | 'front' | 'right' | 'left' | 'back'
 
 interface UrlProductPayload {
@@ -121,7 +130,15 @@ const state = {
   trackingBannerEl: null as HTMLDivElement | null,
 
   // Modo contagem de passos
-  stepModeActive: false,
+  stepModeActive: false, // passos ou híbrido (sensores de movimento ligados)
+  hybridActive: false,
+  // SLAM "contínuo" (sem saltos de relocalização) e histórico recente
+  slamCont: {x: 0, z: 0},
+  slamLastRaw: null as null | {x: number, z: number},
+  slamHist: [] as {t: number, x: number, z: number}[],
+  slamAnchor: {x: 0, z: 0}, // posição SLAM no último movimento aceite
+  hybridLastStepAt: 0,
+  hybridRejected: 0,
   stepListening: false,
   stepPermissionNeeded: false,
   stepFiltered: 0, // aceleração vertical filtrada (sem gravidade)
@@ -1143,17 +1160,21 @@ const installTrackingListener = (world: any) => {
 // passo move o utilizador `comprimentoPasso` metros na direção para onde a
 // câmara aponta. A rotação continua a vir da câmara (giroscópio/tracking).
 
-// Modo escolhido no editor (modoPassos), com override opcional pelo URL:
-// ?modo=passos liga, ?modo=slam desliga.
-const resolveStepMode = (schemaValue: boolean): boolean => {
+type PositionMode = 'slam' | 'passos' | 'hibrido'
+
+// Modo escolhido no editor (modoHibrido tem prioridade sobre modoPassos), com
+// override opcional pelo URL: ?modo=hibrido | passos | slam
+const resolvePositionMode = (hybrid: boolean, steps: boolean): PositionMode => {
   try {
     const m = new URLSearchParams(window.location.search).get('modo')?.toLowerCase()
-    if (m === 'passos' || m === 'steps') return true
-    if (m === 'slam') return false
+    if (m === 'hibrido' || m === 'híbrido' || m === 'hybrid') return 'hibrido'
+    if (m === 'passos' || m === 'steps') return 'passos'
+    if (m === 'slam') return 'slam'
   } catch {
     // ignora
   }
-  return !!schemaValue
+  if (hybrid) return 'hibrido'
+  return steps ? 'passos' : 'slam'
 }
 
 // Deteção pela oscilação vertical: a direção da gravidade é estimada com um
@@ -1234,7 +1255,10 @@ const requestStepPermission = () => {
 const updateStepUi = () => {
   if (state.stepInfoEl) {
     state.stepInfoEl.style.display = state.stepModeActive ? 'block' : 'none'
-    state.stepInfoEl.textContent = `Modo passos · ${state.stepCount} passos`
+    state.stepInfoEl.textContent = state.hybridActive
+      ? `Modo híbrido · ${state.stepCount - state.hybridRejected} passos` +
+        (state.hybridRejected > 0 ? ` (${state.hybridRejected} ignorados)` : '')
+      : `Modo passos · ${state.stepCount} passos`
   }
   if (state.stepPermBtnEl) {
     state.stepPermBtnEl.style.display =
@@ -3340,6 +3364,7 @@ ecs.registerComponent({
     alvosVirados: ecs.boolean,
     offsetRotacaoAlvo: ecs.f32,
     modoPassos: ecs.boolean,
+    modoHibrido: ecs.boolean,
     comprimentoPasso: ecs.f32,
     sensibilidadePasso: ecs.f32,
     alturaMinimap: ecs.f32,
@@ -3368,6 +3393,7 @@ ecs.registerComponent({
     alvosVirados: true,
     offsetRotacaoAlvo: 0,
     modoPassos: false,
+    modoHibrido: true,
     comprimentoPasso: 0.7,
     sensibilidadePasso: 0.6,
     alturaMinimap: 12,
@@ -3445,6 +3471,7 @@ ecs.registerComponent({
     state.pdrReady = false
     state.pendingSteps = 0
     state.stepCount = 0
+    state.hybridRejected = 0
     state.stepArmed = true
     state.stepFiltered = 0
     state.gravEst = null
@@ -3502,6 +3529,7 @@ ecs.registerComponent({
       alvosVirados,
       offsetRotacaoAlvo,
       modoPassos,
+      modoHibrido,
       comprimentoPasso,
       sensibilidadePasso,
       alturaMinimap,
@@ -3804,13 +3832,23 @@ ecs.registerComponent({
 
     state.stepThreshold = Math.max(0.15, sensibilidadePasso || 0.6)
 
-    // 4a. Modo passos: a posição de navegação vem dos passos contados, não do
-    // SLAM. O rumo continua a ser o da câmara.
-    const stepMode = resolveStepMode(modoPassos)
-    if (stepMode !== state.stepModeActive) {
+    // 4a. Modo de posição:
+    //  - slam:    posição do tracking AR
+    //  - passos:  só passos contados (rumo da câmara)
+    //  - hibrido: passos confirmados pelo SLAM. Um passo só conta se o SLAM
+    //    mostrar deslocação real (abanar o telemóvel no sítio é ignorado); o
+    //    SLAM só conta enquanto se anda (a deriva parado é ignorada); a
+    //    distância/direção de cada passo vêm do SLAM, limitadas a um intervalo
+    //    plausível; saltos de relocalização são ignorados; com tracking
+    //    limitado usa só os passos.
+    const posMode = resolvePositionMode(modoHibrido, modoPassos)
+    const stepMode = posMode !== 'slam'
+    const hybridMode = posMode === 'hibrido'
+    if (stepMode !== state.stepModeActive || hybridMode !== state.hybridActive) {
       state.stepModeActive = stepMode
+      state.hybridActive = hybridMode
       state.pdrReady = false
-      console.log('[navegacao-ar] modo de posição:', stepMode ? 'passos' : 'SLAM')
+      console.log('[navegacao-ar] modo de posição:', posMode)
       if (stepMode) ensureStepSensors()
       else stopStepListener()
       updateTrackingBanner()
@@ -3823,6 +3861,27 @@ ecs.registerComponent({
         state.pdrLastCam = {x: rawX, z: rawZ}
         state.pendingSteps = 0
         state.pdrReady = true
+        state.slamCont = {x: rawX, z: rawZ}
+        state.slamLastRaw = {x: rawX, z: rawZ}
+        state.slamHist = []
+        state.slamAnchor = {x: rawX, z: rawZ}
+        state.hybridLastStepAt = now
+      }
+
+      // SLAM contínuo: acumula os deslocamentos de cada frame, exceto saltos
+      // de relocalização (mais de HYB_FRAME_JUMP num só frame)
+      if (hybridMode && state.slamLastRaw) {
+        const ddx = rawX - state.slamLastRaw.x
+        const ddz = rawZ - state.slamLastRaw.z
+        if (Math.hypot(ddx, ddz) <= HYB_FRAME_JUMP) {
+          state.slamCont.x += ddx
+          state.slamCont.z += ddz
+        }
+        state.slamLastRaw = {x: rawX, z: rawZ}
+        state.slamHist.push({t: now, x: state.slamCont.x, z: state.slamCont.z})
+        while (state.slamHist.length > 2 && now - state.slamHist[0].t > HYB_IDLE_MS + 500) {
+          state.slamHist.shift()
+        }
       }
       // Simulador: as teclas WASD movem a câmara; esse movimento é aplicado
       // diretamente, para se poder testar sem acelerómetro.
@@ -3831,19 +3890,77 @@ ecs.registerComponent({
       if (keyMove) {
         state.pdrPos.x += rawX - state.pdrLastCam.x
         state.pdrPos.z += rawZ - state.pdrLastCam.z
+        // Movimento já aplicado: não volta a contar pelo SLAM
+        state.slamAnchor = {x: state.slamCont.x, z: state.slamCont.z}
       }
       state.pdrLastCam = {x: rawX, z: rawZ}
 
-      if (state.awaitingStartCalib) state.pendingSteps = 0
+      // Posição SLAM há HYB_CONFIRM_WINDOW_MS (para confirmar deslocação real)
+      const slamAgo = (ms: number) => {
+        let ref = state.slamHist[0] || {t: now, x: state.slamCont.x, z: state.slamCont.z}
+        for (const h of state.slamHist) {
+          if (now - h.t >= ms) ref = h
+          else break
+        }
+        return ref
+      }
+
+      if (state.awaitingStartCalib) {
+        state.pendingSteps = 0
+        state.slamAnchor = {x: state.slamCont.x, z: state.slamCont.z}
+      }
       if (state.pendingSteps > 0) {
         const stepLen = Math.max(0.3, comprimentoPasso || 0.7)
+        const n = state.pendingSteps
+        state.pendingSteps = 0
+        state.hybridLastStepAt = now
         // Sem colisões: o utilizador pode "atravessar" a geometria do mapa, para
         // a posição nunca ficar presa nem dessincronizada do movimento real.
         // Só a rota (A*) contorna paredes e bloqueios.
-        state.pdrPos.x += rawFx * stepLen * state.pendingSteps
-        state.pdrPos.z += rawFz * stepLen * state.pendingSteps
-        state.pendingSteps = 0
+        if (!hybridMode || state.trackingLimited) {
+          // Só passos (ou tracking limitado no modo híbrido): rumo da câmara
+          state.pdrPos.x += rawFx * stepLen * n
+          state.pdrPos.z += rawFz * stepLen * n
+          state.slamAnchor = {x: state.slamCont.x, z: state.slamCont.z}
+        } else {
+          const ref = slamAgo(HYB_CONFIRM_WINDOW_MS)
+          const recent = Math.hypot(state.slamCont.x - ref.x, state.slamCont.z - ref.z)
+          if (recent < HYB_MIN_RECENT_MOVE) {
+            // O acelerómetro viu um "passo" mas o SLAM não viu deslocação:
+            // abanar no sítio. Ignorado.
+            state.hybridRejected += 1
+            state.slamAnchor = {x: state.slamCont.x, z: state.slamCont.z}
+          } else {
+            // Distância e direção do SLAM desde o último movimento aceite,
+            // limitadas a um intervalo plausível para n passos
+            const vx = state.slamCont.x - state.slamAnchor.x
+            const vz = state.slamCont.z - state.slamAnchor.z
+            const dist = Math.hypot(vx, vz)
+            const expected = stepLen * n
+            const used = Math.min(expected * HYB_MAX_SCALE, Math.max(expected * HYB_MIN_SCALE, dist))
+            const dirX = dist > 0.05 ? vx / dist : rawFx
+            const dirZ = dist > 0.05 ? vz / dist : rawFz
+            state.pdrPos.x += dirX * used
+            state.pdrPos.z += dirZ * used
+            state.slamAnchor = {x: state.slamCont.x, z: state.slamCont.z}
+          }
+        }
         updateStepUi()
+      } else if (hybridMode && now - state.hybridLastStepAt > HYB_IDLE_MS) {
+        // Sem passos: normalmente o utilizador está parado e a deriva do SLAM
+        // é descartada. Exceção: deslocação SLAM consistente e grande (ex.:
+        // passos suaves não detetados) com tracking normal é aceite.
+        const ref = slamAgo(HYB_IDLE_MS)
+        const recent = Math.hypot(state.slamCont.x - ref.x, state.slamCont.z - ref.z)
+        if (!state.trackingLimited && recent >= HYB_NO_STEP_ACCEPT) {
+          state.pdrPos.x += state.slamCont.x - state.slamAnchor.x
+          state.pdrPos.z += state.slamCont.z - state.slamAnchor.z
+          state.slamAnchor = {x: state.slamCont.x, z: state.slamCont.z}
+          state.hybridLastStepAt = now
+        } else {
+          // Descarta a deriva mais antiga do que a janela
+          state.slamAnchor = {x: ref.x, z: ref.z}
+        }
       }
       rawX = state.pdrPos.x
       rawZ = state.pdrPos.z
