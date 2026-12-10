@@ -337,7 +337,7 @@
             },
             "inclinacaoSeta": 18,
             "distanciaSeta": 1.8,
-            "suavizacao": 4,
+            "suavizacao": 10,
             "pontoQR1": {
               "type": "entity",
               "id": "ec6e72bf-edc9-4b64-97c6-d8b3e2e29113"
@@ -345,8 +345,8 @@
             "pulsarSeta": 0,
             "modoPassos": true,
             "offsetRotacaoAlvo": 180,
-            "comprimentoPasso": 0.6,
-            "sensibilidadePasso": 0.5
+            "comprimentoPasso": 0.4,
+            "sensibilidadePasso": 0.4
           }
         }
       },
