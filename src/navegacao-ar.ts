@@ -31,12 +31,14 @@ const QR_SCAN_INTERVAL_MS = 250
 type DirectionMode = 'arrived' | 'front' | 'right' | 'left' | 'back'
 
 interface UrlProductPayload {
+  id?: string
   target?: string
   brand?: string
   product?: string
   name?: string
   image?: string
   img?: string
+  imageUrl?: string
 }
 
 interface ActiveStop {
@@ -213,6 +215,9 @@ const state = {
 
   // Paragens, check-ins e conclusão na saída
   urlItems: null as UrlProductPayload[] | null,
+  urlBack: '', // link de regresso ao carrinho do site (#data -> urlBack)
+  warnedUnmatched: new Set<string>(),
+  backBtnEl: null as HTMLButtonElement | null,
   stops: [] as ActiveStop[],
   selectedStopIndex: 0,
   checkedInKeys: new Set<string>(),
@@ -255,8 +260,55 @@ const state = {
 // Leitura dos Parâmetros do URL (Website -> GitHub Pages)
 // -----------------------------------------------------------------------------
 
-const parseUrlProducts = (): UrlProductPayload[] | null => {
+// Formato do site (carrinho): ...#data=<JSON codificado no URL>
+//   {"urlBack": "<link de regresso ao carrinho>",
+//    "cart": [{"id": "...", "brand": "TOBLERONE", "name": "...", "imageUrl": "..."}]}
+// A imagem pode vir como data URI (base64). O "#" não é enviado ao servidor.
+const readHashData = (): any | null => {
+  const hash = window.location.hash || ''
+  // Extração manual: URLSearchParams converteria "+" em espaço (base64)
+  const m = hash.match(/(?:^#|&)data=([^&]*)/)
+  if (!m) return null
   try {
+    return JSON.parse(decodeURIComponent(m[1]))
+  } catch (err) {
+    console.warn('[navegacao-ar] "data" no URL não é JSON válido:', err)
+    return null
+  }
+}
+
+const updateBackButton = () => {
+  if (state.backBtnEl) {
+    state.backBtnEl.style.display = /^https?:\/\//i.test(state.urlBack) ? 'block' : 'none'
+  }
+}
+
+// O site pode atualizar o #data sem recarregar a página: volta a ler o carrinho
+const onHashChange = () => {
+  state.urlItems = parseUrlProducts()
+  state.warnedUnmatched.clear()
+  state.checkedInKeys.clear()
+  state.exitReached = false
+  state.userManuallySelectedStop = false
+  state.selectedStopIndex = 0
+  state.lastStopsSignature = ''
+  state.lastRenderedCardKey = ''
+  updateBackButton()
+}
+
+const parseUrlProducts = (): UrlProductPayload[] | null => {
+  state.urlBack = ''
+  try {
+    const data = readHashData()
+    if (data && typeof data === 'object') {
+      if (typeof data.urlBack === 'string') state.urlBack = data.urlBack
+      const cart = Array.isArray(data.cart) ? data.cart : Array.isArray(data) ? data : null
+      if (cart && cart.length > 0) {
+        console.log('[navegacao-ar] carrinho do URL:', cart.length, 'produtos')
+        return cart
+      }
+    }
+
     const params = new URLSearchParams(window.location.search)
 
     const itemsRaw = params.get('items') || params.get('cart')
@@ -2430,7 +2482,29 @@ const createUI = () => {
     resetExperience()
   })
 
-  state.exitOverlayEl.append(exitIcon, exitBadge, exitTitle, exitSubtitle, exitRestartBtn)
+  // Regressar ao carrinho do site (só se o URL trouxer urlBack)
+  state.backBtnEl = document.createElement('button')
+  state.backBtnEl.type = 'button'
+  state.backBtnEl.textContent = 'Voltar ao Carrinho'
+  state.backBtnEl.style.cssText = `
+    display: none;
+    width: 100%;
+    padding: 11px 16px;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 12px;
+    background: transparent;
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 800;
+    cursor: pointer;
+    touch-action: manipulation;
+  `
+  state.backBtnEl.addEventListener('click', () => {
+    if (/^https?:\/\//i.test(state.urlBack)) window.location.href = state.urlBack
+  })
+  updateBackButton()
+
+  state.exitOverlayEl.append(exitIcon, exitBadge, exitTitle, exitSubtitle, exitRestartBtn, state.backBtnEl)
   root.appendChild(state.exitOverlayEl)
 
   // 5. Barra de Produto Atual acima do minimapa
@@ -2622,6 +2696,7 @@ const removeUI = () => {
   state.checkinShownAt = 0
   state.checkinStopEid = 0
   state.exitOverlayEl = null
+  state.backBtnEl = null
   state.lastStopsSignature = ''
   state.lastRenderedCardKey = ''
   state.currentDirMode = ''
@@ -3092,6 +3167,9 @@ ecs.registerComponent({
       console.warn('[navegacao-ar] não foi possível ler a posição inicial da câmara', err)
     }
     state.urlItems = parseUrlProducts()
+    state.warnedUnmatched.clear()
+    window.removeEventListener('hashchange', onHashChange)
+    window.addEventListener('hashchange', onHashChange)
     state.selectedStopIndex = 0
     state.checkedInKeys.clear()
     state.exitReached = false
@@ -3126,6 +3204,7 @@ ecs.registerComponent({
   },
 
   remove: (world) => {
+    window.removeEventListener('hashchange', onHashChange)
     removeImageTargetListener()
     stopQrScannerLoop()
     state.scannerOpen = false
@@ -3253,28 +3332,38 @@ ecs.registerComponent({
     const productStops: ActiveStop[] = []
     if (state.urlItems && state.urlItems.length > 0 && sceneTargets.length > 0) {
       state.urlItems.forEach((item, idx) => {
-        const searchKey = normalizeKey(item.target || item.brand || '')
-        const matched =
-          sceneTargets.find((t, tIdx) => {
-            const normName = normalizeKey(t.name)
-            return (
-              searchKey === normName ||
-              searchKey === t.id ||
-              searchKey === String(tIdx + 1) ||
-              (searchKey.length > 0 && normName.includes(searchKey))
-            )
-          }) || sceneTargets[idx % sceneTargets.length]
+        // A marca do carrinho (ex.: "TOBLERONE") é comparada com nomeAlvo1..5
+        const searchKey = normalizeKey(String(item.target || item.brand || ''))
+        const matched = sceneTargets.find((t, tIdx) => {
+          const normName = normalizeKey(t.name)
+          return (
+            searchKey === normName ||
+            searchKey === t.id ||
+            searchKey === String(tIdx + 1) ||
+            (searchKey.length > 0 && (normName.includes(searchKey) || searchKey.includes(normName)))
+          )
+        })
+        if (!matched) {
+          // Produto sem secção correspondente na loja: não é inventado um destino
+          if (!state.warnedUnmatched.has(searchKey)) {
+            state.warnedUnmatched.add(searchKey)
+            console.warn('[navegacao-ar] produto sem alvo correspondente:', item.brand, item.name)
+          }
+          return
+        }
 
         productStops.push({
-          key: `${matched.id}_${idx}`,
+          key: `${matched.id}_${item.id || idx}`,
           eid: matched.eid,
           brand: item.brand || matched.name,
           product: item.product || item.name || matched.name,
-          image: item.image || item.img || '',
+          image: item.imageUrl || item.image || item.img || '',
           isExit: false,
         })
       })
-    } else {
+    }
+    // Sem produtos (sem URL ou nenhum corresponde): mostra todos os alvos
+    if (productStops.length === 0) {
       sceneTargets.forEach((t) => {
         productStops.push({
           key: t.id,
