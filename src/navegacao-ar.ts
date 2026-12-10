@@ -26,7 +26,6 @@ const POS_DEADZONE = 0.02
 const GRID_CELL_SIZE = 0.2 // grelha mais fina: bloqueios mais detalhados
 const OFF_ROUTE_REPATH = 1.8 // m: só recalcula a rota se sair mesmo do corredor
 const OFF_ROUTE_COOLDOWN_MS = 800
-const COLLISION_SUBSTEP = 0.1 // m: os passos são divididos para não atravessar paredes finas
 const QR_SCAN_INTERVAL_MS = 250
 
 type DirectionMode = 'arrived' | 'front' | 'right' | 'left' | 'back'
@@ -243,6 +242,9 @@ const state = {
   checkinShownAt: 0,
   checkinStopEid: 0 as any,
 
+  // Rotação original (do editor) de cada modelo de alvo, para os virar para o utilizador
+  targetBaseQuat: new Map<any, {x: number, y: number, z: number, w: number}>(),
+
   // Mensagem final de Saída
   exitOverlayEl: null as HTMLDivElement | null,
 }
@@ -411,40 +413,6 @@ const gridToWorld = (grid: NavGrid, gx: number, gz: number): WorldPoint => ({
 const isWalkable = (grid: NavGrid, gx: number, gz: number): boolean => {
   if (gx < 0 || gx >= grid.cols || gz < 0 || gz >= grid.rows) return false
   return grid.blocked[gz * grid.cols + gx] === 0
-}
-
-const isWorldWalkable = (grid: NavGrid | null, x: number, z: number): boolean => {
-  if (!grid) return true
-  if (x < grid.minX || x > grid.maxX || z < grid.minZ || z > grid.maxZ) return true
-  const c = worldToGrid(grid, x, z)
-  return isWalkable(grid, c.gx, c.gz)
-}
-
-// Move uma posição (modo passos) sem atravessar paredes/bloqueios: o passo é
-// dividido em pequenos troços e, contra uma parede, desliza ao longo dela.
-// Se a posição atual já estiver dentro de uma zona bloqueada (ex.: deriva),
-// move-se livremente para não ficar preso.
-const moveWithCollision = (pos: {x: number, z: number}, dx: number, dz: number) => {
-  const grid = state.navGrid
-  const len = Math.hypot(dx, dz)
-  if (len < 1e-6) return
-  const n = Math.max(1, Math.ceil(len / COLLISION_SUBSTEP))
-  const sx = dx / n
-  const sz = dz / n
-  for (let i = 0; i < n; i++) {
-    const nx = pos.x + sx
-    const nz = pos.z + sz
-    if (!grid || !isWorldWalkable(grid, pos.x, pos.z) || isWorldWalkable(grid, nx, nz)) {
-      pos.x = nx
-      pos.z = nz
-    } else if (isWorldWalkable(grid, nx, pos.z)) {
-      pos.x = nx
-    } else if (isWorldWalkable(grid, pos.x, nz)) {
-      pos.z = nz
-    } else {
-      return
-    }
-  }
 }
 
 const findNearestWalkable = (grid: NavGrid, wx: number, wz: number): GridCell => {
@@ -3016,6 +2984,8 @@ ecs.registerComponent({
     pulsarSeta: ecs.f32,
     distanciaVerde: ecs.f32,
     distanciaChegada: ecs.f32,
+    alvosVirados: ecs.boolean,
+    offsetRotacaoAlvo: ecs.f32,
     modoPassos: ecs.boolean,
     comprimentoPasso: ecs.f32,
     sensibilidadePasso: ecs.f32,
@@ -3042,6 +3012,8 @@ ecs.registerComponent({
     pulsarSeta: 0.08,
     distanciaVerde: 4,
     distanciaChegada: 1.5,
+    alvosVirados: true,
+    offsetRotacaoAlvo: 0,
     modoPassos: false,
     comprimentoPasso: 0.7,
     sensibilidadePasso: 0.6,
@@ -3062,6 +3034,7 @@ ecs.registerComponent({
     state.scannerOpen = false
     state.scannerAutoChecked = false
     state.awaitingStartCalib = false
+    state.targetBaseQuat.clear()
     state.navGridVersion = 0
     state.lastPathGridVersion = -1
     state.optimizedKeyOrder = []
@@ -3167,6 +3140,8 @@ ecs.registerComponent({
       pulsarSeta,
       distanciaVerde,
       distanciaChegada,
+      alvosVirados,
+      offsetRotacaoAlvo,
       modoPassos,
       comprimentoPasso,
       sensibilidadePasso,
@@ -3484,18 +3459,19 @@ ecs.registerComponent({
       const keyMove = !!(keys.w || keys.a || keys.s || keys.d ||
         keys.arrowup || keys.arrowdown || keys.arrowleft || keys.arrowright)
       if (keyMove) {
-        moveWithCollision(state.pdrPos, rawX - state.pdrLastCam.x, rawZ - state.pdrLastCam.z)
+        state.pdrPos.x += rawX - state.pdrLastCam.x
+        state.pdrPos.z += rawZ - state.pdrLastCam.z
       }
       state.pdrLastCam = {x: rawX, z: rawZ}
 
       if (state.awaitingStartCalib) state.pendingSteps = 0
       if (state.pendingSteps > 0) {
         const stepLen = Math.max(0.3, comprimentoPasso || 0.7)
-        moveWithCollision(
-          state.pdrPos,
-          rawFx * stepLen * state.pendingSteps,
-          rawFz * stepLen * state.pendingSteps
-        )
+        // Sem colisões: o utilizador pode "atravessar" a geometria do mapa, para
+        // a posição nunca ficar presa nem dessincronizada do movimento real.
+        // Só a rota (A*) contorna paredes e bloqueios.
+        state.pdrPos.x += rawFx * stepLen * state.pendingSteps
+        state.pdrPos.z += rawFz * stepLen * state.pendingSteps
         state.pendingSteps = 0
         updateStepUi()
       }
@@ -3609,6 +3585,39 @@ ecs.registerComponent({
     }
 
     const nextTurnPoint = getSteeringWaypoint(remainingPath, 1.45)
+
+    // 5b. Modelo do alvo virado para o utilizador (só em torno do eixo Y, fica
+    // na vertical). A rotação do editor é mantida como base: o modelo roda
+    // sobre si mesmo para que a sua frente (+Z, ajustável com
+    // offsetRotacaoAlvo) aponte para a câmara real.
+    if (alvosVirados !== false && activeStop?.eid) {
+      const eid = activeStop.eid
+      if (!state.targetBaseQuat.has(eid)) {
+        const q0 = ecs.Quaternion.get(world, eid)
+        state.targetBaseQuat.set(eid, {x: q0.x, y: q0.y, z: q0.z, w: q0.w})
+      }
+      const base = state.targetBaseQuat.get(eid)!
+      const tp = ecs.math.vec3.zero()
+      world.transform.getWorldPosition(eid, tp)
+      const toCamX = camRealX - tp.x
+      const toCamZ = camRealZ - tp.z
+      if (Math.hypot(toCamX, toCamZ) > 0.05) {
+        const yaw = Math.atan2(toCamX, toCamZ) + ((offsetRotacaoAlvo || 0) * Math.PI) / 180
+        const hy = Math.sin(yaw / 2)
+        const hw = Math.cos(yaw / 2)
+        // q = rotY(yaw) * base
+        ecs.Quaternion.set(world, eid, {
+          x: hw * base.x + hy * base.z,
+          y: hw * base.y + hy * base.w,
+          z: hw * base.z - hy * base.x,
+          w: hw * base.w - hy * base.y,
+        })
+      }
+    } else if (alvosVirados === false && state.targetBaseQuat.size > 0) {
+      // Desligado no editor: repõe as rotações originais
+      state.targetBaseQuat.forEach((q, eid) => ecs.Quaternion.set(world, eid, q))
+      state.targetBaseQuat.clear()
+    }
 
     // 6. Posicionar e rodar a seta 3D na direção do próximo ponto livre
     if (setaAR) {
