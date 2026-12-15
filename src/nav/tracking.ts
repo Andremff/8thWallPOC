@@ -1,5 +1,6 @@
 import * as ecs from '@8thwall/ecs'
 import {state} from './estado'
+import {positioning} from './posicionamento'
 
 // -----------------------------------------------------------------------------
 // Estado do tracking (reality.trackingstatus)
@@ -28,8 +29,8 @@ export const onTrackingStatus = (event: any) => {
   const d = event?.data ?? event ?? {}
   console.log('[navegacao-ar] trackingstatus', d?.status, d?.reason)
   state.trackingLimited = String(d.status || '').toUpperCase() === 'LIMITED'
-  if (String(d.status || '').toUpperCase() === 'NORMAL') state.trackingEverNormal = true
   state.trackingReason = String(d.reason || '').toUpperCase()
+  positioning.onTrackingStatus(String(d.status || '').toUpperCase(), state.trackingReason)
   updateTrackingBanner()
 }
 

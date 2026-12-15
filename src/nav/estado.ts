@@ -20,10 +20,10 @@ export const state = {
   miniCamera: null as any,
   rawCamPos: null as any,
   rawCamDir: null as any,
+  rawCamQuat: null as any,
 
   // Estado suavizado para estabilidade AR
   smoothReady: false,
-  smoothPos: {x: 0, y: 0, z: 0},
   smoothDir: {x: 0, z: -1},
   smoothArrowPos: {x: 0, y: 0, z: 0},
   smoothPitch: 0, // inclinação (para cima/baixo) suavizada da câmara, em rad
@@ -37,34 +37,15 @@ export const state = {
 
   // Modo contagem de passos
   stepModeActive: false, // passos ou híbrido (sensores de movimento ligados)
-  hybridActive: false,
   // SLAM "contínuo" (sem saltos de relocalização) e histórico recente
-  slamCont: {x: 0, z: 0},
-  slamLastRaw: null as null | {x: number, z: number},
-  slamHist: [] as {t: number, x: number, z: number}[],
-  slamAnchor: {x: 0, z: 0}, // posição SLAM no último movimento aceite
-  hybridLastStepAt: 0,
-  hybridRejected: 0,
   stepListening: false,
   stepPermissionNeeded: false,
-  stepFiltered: 0, // aceleração vertical filtrada (sem gravidade)
-  stepArmed: true,
-  stepThreshold: 0.6, // m/s² (sensibilidadePasso)
-  gravEst: null as null | {x: number, y: number, z: number},
-  lastStepAt: 0,
-  pendingSteps: 0,
   stepCount: 0,
-  pdrReady: false,
-  pdrPos: {x: 0, z: 0},
-  pdrLastCam: {x: 0, z: 0},
   stepInfoEl: null as HTMLDivElement | null,
 
   // Ponto de partida (posição da câmara no editor)
   startPos: null as null | {x: number, z: number},
-  startOffset: {x: 0, z: 0},
   startLocked: false,
-  startTickAt: 0,
-  trackingEverNormal: false,
 
   // Transformação tracking -> mapa: nav = Rot(navYawFix) * tracking + startOffset.
   // navYawFix só muda com a leitura de um QR code (alinha a direção).

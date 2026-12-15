@@ -56,3 +56,64 @@ export interface OrientedBlocker {
   minZ: number
   maxZ: number
 }
+
+// Motor de posicionamento (SLAM + passos)
+export interface Vec2 {
+  x: number
+  z: number
+}
+
+export interface Vec3 {
+  x: number
+  y: number
+  z: number
+}
+
+export interface Quat4 {
+  x: number
+  y: number
+  z: number
+  w: number
+}
+
+export type StepPhase = 'waiting' | 'positivePeak'
+
+export interface PendingStep {
+  headingX: number
+  headingZ: number
+  remaining: number
+  detectedAt: number
+}
+
+export interface CalibrationRequest {
+  x: number
+  z: number
+  yaw: number | null
+  label: string
+}
+
+export interface RawCameraPose {
+  camX: number
+  camY: number
+  camZ: number
+  fwd3D: Vec3
+  up3D: Vec3
+  quat: Quat4
+}
+
+export interface SmoothedPose {
+  camX: number
+  camY: number
+  camZ: number
+  camRealX: number
+  camRealY: number
+  camRealZ: number
+  camRealFx: number
+  camRealFz: number
+  camFwd3D: Vec3
+  camUp3D: Vec3
+  fx: number
+  fz: number
+  posAlpha: number
+  rotAlpha: number
+}

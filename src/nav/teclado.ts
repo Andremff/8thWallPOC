@@ -43,7 +43,10 @@ export const removeKeyboard = () => {
 // Movimento de Teste no PC
 // -----------------------------------------------------------------------------
 
-export const updateKeyboardMovement = (world: any, cameraEntity: any) => {
+// Devolve o deslocamento aplicado à câmara (referencial do tracking)
+export const updateKeyboardMovement = (
+  world: any, cameraEntity: any
+): {movedX: number, movedZ: number, hasInput: boolean} => {
   // Input local: forward (W/S) e strafe (A/D)
   let inF = 0
   let inR = 0
@@ -71,7 +74,7 @@ export const updateKeyboardMovement = (world: any, cameraEntity: any) => {
   }
 
   const len = Math.hypot(inF, inR)
-  if (len === 0) return
+  if (len === 0) return {movedX: 0, movedZ: 0, hasInput: false}
 
   // Movimento relativo à orientação atual da câmara (plano XZ),
   // em vez de eixos fixos do mundo.
@@ -92,10 +95,13 @@ export const updateKeyboardMovement = (world: any, cameraEntity: any) => {
   const rz = fx
 
   const step = TEST_SPEED / len
+  const dx = (fx * inF + rx * inR) * step
+  const dz = (fz * inF + rz * inR) * step
   const pos = ecs.Position.get(world, cameraEntity)
   ecs.Position.set(world, cameraEntity, {
-    x: pos.x + (fx * inF + rx * inR) * step,
+    x: pos.x + dx,
     y: pos.y,
-    z: pos.z + (fz * inF + rz * inR) * step,
+    z: pos.z + dz,
   })
+  return {movedX: dx, movedZ: dz, hasInput: true}
 }

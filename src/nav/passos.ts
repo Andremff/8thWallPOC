@@ -1,12 +1,11 @@
-import {GRAVITY, GRAVITY_TRACKING, STEP_MIN_INTERVAL_MS, STEP_SMOOTHING} from './constantes'
 import {state} from './estado'
+import {positioning} from './posicionamento'
 
 // -----------------------------------------------------------------------------
-// Modo contagem de passos (sem posição do SLAM)
+// Sensores de movimento (passos)
 // -----------------------------------------------------------------------------
-// A posição é estimada a partir dos passos detetados no acelerómetro: cada
-// passo move o utilizador `comprimentoPasso` metros na direção para onde a
-// câmara aponta. A rotação continua a vir da câmara (giroscópio/tracking).
+// Os passos detetados ajudam o SLAM (ver posicionamento.ts): calibram a escala
+// e substituem o SLAM quando este fica parado ou limitado.
 
 export type PositionMode = 'slam' | 'passos' | 'hibrido'
 
@@ -25,39 +24,30 @@ export const resolvePositionMode = (hybrid: boolean, steps: boolean): PositionMo
   return steps ? 'passos' : 'slam'
 }
 
-// Deteção pela oscilação vertical: a direção da gravidade é estimada com um
-// filtro lento e a aceleração é projetada nela. Cada passo produz um pico
-// "para cima" seguido de uma descida, independentemente de como o telemóvel
-// é segurado. (A magnitude total quase não muda ao andar com o telemóvel
-// estável à frente, por isso só contava passos ao abanar.)
+// Cada amostra do acelerómetro/giroscópio vai para o motor de posicionamento,
+// que deteta os passos (pico + vale), ignora abanões e rotações rápidas e
+// deixa de contar enquanto um ecrã (leitor de QR, fim) está aberto.
 export const onDeviceMotion = (e: DeviceMotionEvent) => {
   const a = e.accelerationIncludingGravity
   if (!a || a.x == null || a.y == null || a.z == null) return
-
-  if (!state.gravEst) {
-    state.gravEst = {x: a.x, y: a.y, z: a.z}
-    return
-  }
-  const g = state.gravEst
-  g.x += (a.x - g.x) * GRAVITY_TRACKING
-  g.y += (a.y - g.y) * GRAVITY_TRACKING
-  g.z += (a.z - g.z) * GRAVITY_TRACKING
-  const gLen = Math.hypot(g.x, g.y, g.z) || GRAVITY
-
-  // Componente vertical da aceleração linear (positivo = para cima)
-  const vertical = ((a.x - g.x) * g.x + (a.y - g.y) * g.y + (a.z - g.z) * g.z) / gLen
-  state.stepFiltered += (vertical - state.stepFiltered) * STEP_SMOOTHING
-  const f = state.stepFiltered
-  const t = performance.now()
-  const threshold = state.stepThreshold
-
-  if (!state.stepArmed && f < threshold * 0.25) {
-    state.stepArmed = true
-  } else if (state.stepArmed && f > threshold && t - state.lastStepAt > STEP_MIN_INTERVAL_MS) {
-    state.stepArmed = false
-    state.lastStepAt = t
-    state.pendingSteps += 1
-    state.stepCount += 1
+  const aLin = e.acceleration
+  const rr = e.rotationRate
+  const stepped = positioning.ingestMotionSample({
+    axInclG: a.x,
+    ayInclG: a.y,
+    azInclG: a.z,
+    axLin: aLin?.x,
+    ayLin: aLin?.y,
+    azLin: aLin?.z,
+    rotAlphaDps: rr?.alpha,
+    rotBetaDps: rr?.beta,
+    rotGammaDps: rr?.gamma,
+    now: performance.now(),
+    blockedByUi: state.awaitingStartCalib || state.scannerOpen || state.exitReached,
+  })
+  if (stepped) {
+    state.stepCount = positioning.stepCount
+    updateStepUi()
   }
 }
 
@@ -72,6 +62,7 @@ export const startStepListener = () => {
 export const stopStepListener = () => {
   if (state.stepListening) window.removeEventListener('devicemotion', onDeviceMotion)
   state.stepListening = false
+  positioning.resetStepDetector()
 }
 
 // iOS exige autorização explícita (num toque do utilizador) para os sensores
@@ -103,10 +94,7 @@ export const requestStepPermission = () => {
 export const updateStepUi = () => {
   if (state.stepInfoEl) {
     state.stepInfoEl.style.display = state.stepModeActive ? 'block' : 'none'
-    state.stepInfoEl.textContent = state.hybridActive
-      ? `Modo híbrido · ${state.stepCount - state.hybridRejected} passos` +
-        (state.hybridRejected > 0 ? ` (${state.hybridRejected} ignorados)` : '')
-      : `Modo passos · ${state.stepCount} passos`
+    state.stepInfoEl.textContent = `SLAM + passos · ${state.stepCount} passos`
   }
   if (state.stepPermBtnEl) {
     state.stepPermBtnEl.style.display =

@@ -1,17 +1,17 @@
 import * as ecs from '@8thwall/ecs'
 import {normalizeKey, onHashChange, parseUrlProducts} from './nav/carrinho'
-import {MAP_SETTLE_MS, OFF_ROUTE_COOLDOWN_MS, OFF_ROUTE_REPATH, PITCH_LIMIT_DOWN, PITCH_LIMIT_UP, POS_DEADZONE, START_SETTLE_MS} from './nav/constantes'
+import {MAP_SETTLE_MS, OFF_ROUTE_COOLDOWN_MS, OFF_ROUTE_REPATH, PITCH_LIMIT_DOWN, PITCH_LIMIT_UP} from './nav/constantes'
 import {state} from './nav/estado'
 import {setArrowGreen, vibrateDevice} from './nav/feedback'
 import {lerpAngle, normalizeAngle, rotateY} from './nav/matematica'
 import {capRendererPixelRatio, disposeMinimapRouteVisual, installRendererHook, restoreRenderer, setRouteLineGreen, updateMinimapRouteVisual} from './nav/minimapa'
-import {stopStepListener} from './nav/passos'
-import {applyStartAndCalibration, updatePositionMode} from './nav/posicao'
+import {ensureStepSensors, resolvePositionMode, stopStepListener, updateStepUi} from './nav/passos'
+import {positioning} from './nav/posicionamento'
 import {installImageTargetListener, loadJsQr, openScanner, removeImageTargetListener, stopQrScannerLoop, syncQrQuickButtons} from './nav/qr'
 import {computePathAStar, getSteeringWaypoint, optimizeProductStopsOrder, pathLength, projectOntoPath, rebuildNavigationGrid} from './nav/rota'
 import {installKeyboard, removeKeyboard, updateKeyboardMovement} from './nav/teclado'
 import type {ActiveStop, DirectionMode, QrStation, WorldPoint} from './nav/tipos'
-import {installTrackingListener, removeTrackingListener} from './nav/tracking'
+import {installTrackingListener, removeTrackingListener, updateTrackingBanner} from './nav/tracking'
 import {getArrowSvg, showExitFinishedModal, showProductCheckinTicket, syncDropdownOptions, updateCheckinAutoDismiss, updateProductCard, updateSkipExitButton} from './nav/ui/fluxo'
 import {createUI, removeUI} from './nav/ui/interface'
 
@@ -101,10 +101,9 @@ ecs.registerComponent({
     // Ponto de partida = posição da câmara definida no editor (lida antes de o
     // tracking AR passar a controlar a câmara).
     state.startPos = null
-    state.startOffset = {x: 0, z: 0}
+    positioning.reset()
+    state.stepModeActive = false
     state.startLocked = false
-    state.startTickAt = 0
-    state.trackingEverNormal = false
     state.navYawFix = 0
     state.pendingCalib = null
     state.scannerOpen = false
@@ -132,6 +131,7 @@ ecs.registerComponent({
         const p = ecs.Position.get(world, cam)
         if (p && Number.isFinite(p.x) && Number.isFinite(p.z)) {
           state.startPos = {x: p.x, z: p.z}
+          positioning.startPos = {x: p.x, y: Number.isFinite(p.y) ? p.y : 1.38, z: p.z}
           console.log('[navegacao-ar] ponto de partida (editor):', p.x.toFixed(2), p.z.toFixed(2))
         }
       }
@@ -165,13 +165,7 @@ ecs.registerComponent({
     state.routeVisualFrom = {x: Infinity, z: Infinity}
     state.currentRouteDistance = 0
     state.hiddenBlockerObjects = []
-    state.pdrReady = false
-    state.pendingSteps = 0
     state.stepCount = 0
-    state.hybridRejected = 0
-    state.stepArmed = true
-    state.stepFiltered = 0
-    state.gravEst = null
     installKeyboard()
     createUI()
   },
@@ -423,21 +417,23 @@ ecs.registerComponent({
 
     if (!camara || !activeStop) return
 
-    updateKeyboardMovement(world, camara)
+    const kb = updateKeyboardMovement(world, camara)
 
     const targetPos = ecs.math.vec3.zero()
     world.transform.getWorldPosition(activeStop.eid, targetPos)
 
-    // 3. Ler posição e direção brutas da câmara
+    // 3. Ler a pose bruta da câmara (referencial do tracking)
     let rawX = 0
     let rawY = 0
     let rawZ = 0
-    let rawFx = 0
-    let rawFz = -1
     let rawPitch = 0 // < 0 = telemóvel apontado para baixo
+    let fwd3D = {x: 0, y: 0, z: -1}
+    let up3D = {x: 0, y: 1, z: 0}
+    let quat = {x: 0, y: 0, z: 0, w: 1}
 
     const activeThreeCam = world.three?.activeCamera
     if (activeThreeCam) {
+      activeThreeCam.updateMatrixWorld?.(true)
       if (!state.rawCamPos) state.rawCamPos = activeThreeCam.position.clone()
       if (!state.rawCamDir) state.rawCamDir = activeThreeCam.position.clone()
 
@@ -448,12 +444,23 @@ ecs.registerComponent({
       rawY = state.rawCamPos.y
       rawZ = state.rawCamPos.z
 
-      const dirLen = Math.hypot(state.rawCamDir.x, state.rawCamDir.z)
-      if (dirLen > 0.0001) {
-        rawFx = state.rawCamDir.x / dirLen
-        rawFz = state.rawCamDir.z / dirLen
+      const d = state.rawCamDir
+      const fl = Math.hypot(d.x, d.y, d.z)
+      if (fl > 1e-4) fwd3D = {x: d.x / fl, y: d.y / fl, z: d.z / fl}
+      rawPitch = Math.atan2(d.y, Math.hypot(d.x, d.z))
+
+      const e = activeThreeCam.matrixWorld?.elements
+      if (e && e.length >= 16) {
+        const ul = Math.hypot(e[4], e[5], e[6])
+        if (ul > 1e-4) up3D = {x: e[4] / ul, y: e[5] / ul, z: e[6] / ul}
       }
-      rawPitch = Math.atan2(state.rawCamDir.y, dirLen)
+      if (typeof activeThreeCam.getWorldQuaternion === 'function') {
+        if (!state.rawCamQuat) state.rawCamQuat = activeThreeCam.quaternion.clone()
+        activeThreeCam.getWorldQuaternion(state.rawCamQuat)
+        quat = {
+          x: state.rawCamQuat.x, y: state.rawCamQuat.y, z: state.rawCamQuat.z, w: state.rawCamQuat.w,
+        }
+      }
     } else {
       const ecsPos = ecs.math.vec3.zero()
       world.transform.getWorldPosition(camara, ecsPos)
@@ -462,85 +469,92 @@ ecs.registerComponent({
       rawZ = ecsPos.z
     }
 
-    // 4. Suavização exponencial + deadzone
-    const smoothSpeed = Math.max(1, suavizacao || 6)
-    const posAlpha = 1 - Math.exp(-smoothSpeed * dt)
-    const rotAlpha = 1 - Math.exp(-(smoothSpeed * 1.25) * dt)
-
     installTrackingListener(world)
 
-    // Posição real da câmara (referencial do tracking): é onde a seta AR é
-    // desenhada, independentemente do modo.
-    const camRealX = rawX
-    const camRealZ = rawZ
-
-    const mapped = applyStartAndCalibration(rawX, rawZ, rawFx, rawFz, now, qrAlinharDirecao)
-    rawX = mapped.x
-    rawZ = mapped.z
-    rawFx = mapped.fx
-    rawFz = mapped.fz
-
-    state.stepThreshold = Math.max(0.15, sensibilidadePasso || 0.6)
-
-    const pos = updatePositionMode(rawX, rawZ, rawFx, rawFz, now,
-      modoHibrido, modoPassos, comprimentoPasso)
-    rawX = pos.x
-    rawZ = pos.z
-
-    const fltX = rawX
-    const fltY = rawY
-    const fltZ = rawZ
-
-    if (!state.smoothReady) {
-      state.smoothPos = {x: rawX, y: rawY, z: rawZ}
-      state.smoothDir = {x: rawFx, z: rawFz}
-      const distFront = distanciaSeta || 1.6
-      const yOff = alturaSeta ?? -0.35
-      state.smoothArrowPos = {
-        x: rawX + rawFx * distFront,
-        y: rawY + yOff,
-        z: rawZ + rawFz * distFront,
-      }
-      const initOffsetRad = ((offsetRotacaoSeta || 0) * Math.PI) / 180
-      state.smoothYaw = Math.atan2(
-        targetPos.x - rawX,
-        targetPos.z - rawZ
-      ) + initOffsetRad
-      state.smoothReady = true
-      state.smoothReadyAt = now
-    } else {
-      const moveDelta = Math.hypot(fltX - state.smoothPos.x, fltZ - state.smoothPos.z)
-      if (moveDelta > POS_DEADZONE) {
-        state.smoothPos.x += (fltX - state.smoothPos.x) * posAlpha
-        state.smoothPos.z += (fltZ - state.smoothPos.z) * posAlpha
-      }
-      state.smoothPos.y += (fltY - state.smoothPos.y) * (posAlpha * 0.5)
-
-      // Suavização por ângulo (não por vetor): lerp entre vetores quase
-      // opostos quase não roda no início e demorava segundos a alinhar.
-      const curYaw = Math.atan2(state.smoothDir.x, state.smoothDir.z)
-      const rawYaw = Math.atan2(rawFx, rawFz)
-      const jump = Math.abs(normalizeAngle(rawYaw - curYaw))
-      // No arranque a pose real da câmara (XR/simulador) só chega após alguns
-      // frames; e um salto > 90° num frame não é uma rotação humana. Em ambos
-      // os casos alinha de imediato em vez de suavizar.
-      const settling = now - state.smoothReadyAt < START_SETTLE_MS
-      const newYaw = settling || jump > Math.PI / 2
-        ? rawYaw
-        : lerpAngle(curYaw, rawYaw, rotAlpha)
-      state.smoothDir.x = Math.sin(newYaw)
-      state.smoothDir.z = Math.cos(newYaw)
-      if (settling) {
-        state.smoothPos = {x: rawX, y: rawY, z: rawZ}
+    // 4. Posição no mapa: motor de posicionamento (SLAM + passos), ver
+    // nav/posicionamento.ts. Trata o ponto de partida, a calibração por QR
+    // code, a fusão SLAM + passos e a suavização.
+    if (state.pendingCalib) {
+      positioning.pendingCalib = state.pendingCalib
+      state.pendingCalib = null
+      state.lastPathStopKey = ''
+      state.routeVisualDirty = true
+      // Nova posição conhecida: volta a otimizar a ordem (se ainda não houve
+      // check-ins nem escolhas manuais)
+      if (state.checkedInKeys.size === 0 && !state.userManuallySelectedStop) {
+        state.forceReoptimizeAfterQR = true
       }
     }
 
-    const fx = state.smoothDir.x
-    const fz = state.smoothDir.z
+    // Modo: slam (só SLAM) ou SLAM + passos (modoHibrido / modoPassos, ou
+    // ?modo=hibrido|passos|slam no URL)
+    const stepMode = resolvePositionMode(modoHibrido, modoPassos) !== 'slam'
+    if (stepMode !== state.stepModeActive) {
+      state.stepModeActive = stepMode
+      positioning.stepModeActive = stepMode
+      positioning.initReady = false
+      positioning.resetStepDetector()
+      console.log('[navegacao-ar] modo de posição:', stepMode ? 'SLAM + passos' : 'SLAM')
+      if (stepMode) ensureStepSensors()
+      else stopStepListener()
+      updateTrackingBanner()
+      updateStepUi()
+    }
 
-    const camX = state.smoothPos.x
-    const camY = state.smoothPos.y
-    const camZ = state.smoothPos.z
+    // Teclas do simulador: deslocamento no referencial do mapa
+    const keyMove = rotateY(kb.movedX, kb.movedZ, positioning.navYawFix)
+    const pose = positioning.step({
+      rawPose: {camX: rawX, camY: rawY, camZ: rawZ, fwd3D, up3D, quat},
+      now,
+      dt,
+      qrAlinharDirecao,
+      modoPassos: stepMode,
+      comprimentoPasso,
+      sensibilidadePasso,
+      suavizacao,
+      offsetRotacaoSeta,
+      targetX: targetPos.x,
+      targetZ: targetPos.z,
+      keyMoveX: keyMove.x,
+      keyMoveZ: keyMove.z,
+      hasKeyInput: !state.awaitingStartCalib && kb.hasInput,
+      frozenByUi: state.awaitingStartCalib || state.scannerOpen || state.exitReached,
+    })
+    state.navYawFix = positioning.navYawFix
+    state.startLocked = positioning.startLocked
+
+    const posAlpha = pose.posAlpha
+    const rotAlpha = pose.rotAlpha
+
+    // Posição real da câmara (referencial do tracking): é onde a seta AR é
+    // desenhada.
+    const camRealX = rawX
+    const camRealZ = rawZ
+
+    const fx = pose.fx
+    const fz = pose.fz
+    const camX = pose.camX
+    const camZ = pose.camZ
+    // Altura no referencial do tracking (a seta é desenhada nesse referencial)
+    const camY = pose.camY - positioning.startOffsetY
+
+    // Arranque ou nova calibração: a seta recomeça à frente da câmara
+    if (!state.smoothReady || state.smoothReadyAt !== positioning.smoothReadyAt) {
+      const arDir0 = rotateY(fx, fz, -state.navYawFix)
+      const distFront = distanciaSeta || 1.6
+      const yOff = alturaSeta ?? -0.35
+      state.smoothArrowPos = {
+        x: camRealX + arDir0.x * distFront,
+        y: rawY + yOff,
+        z: camRealZ + arDir0.z * distFront,
+      }
+      const initOffsetRad = ((offsetRotacaoSeta || 0) * Math.PI) / 180
+      state.smoothYaw = Math.atan2(targetPos.x - camX, targetPos.z - camZ) + initOffsetRad
+      state.smoothReady = true
+      state.smoothReadyAt = positioning.smoothReadyAt
+    }
+    state.smoothDir = {x: fx, z: fz}
+
     const offRoute = state.currentWaypoints.length >= 2
       ? projectOntoPath(state.currentWaypoints, {x: camX, z: camZ}).dist
       : Infinity
@@ -594,18 +608,15 @@ ecs.registerComponent({
 
     const nextTurnPoint = getSteeringWaypoint(remainingPath, 1.45)
 
-    // 5a. Posição do modelo do alvo na vista AR: o vetor utilizador -> alvo no
-    // mapa é convertido para o referencial do tracking e somado à câmara real.
-    // Em modo SLAM usa-se a posição não suavizada (mapeamento rígido, sem
-    // atraso); no modo passos a suavizada (evita saltos a cada passo).
+    // 5a. Posição do modelo do alvo na vista AR: a posição no mapa é
+    // convertida para o referencial do tracking com a transformação do motor
+    // de posicionamento (fixa enquanto a mão se mexe: o logo não treme).
     let arTX = targetPos.x
     let arTZ = targetPos.z
     if (activeStop?.eid) {
-      const navX = state.stepModeActive ? camX : fltX
-      const navZ = state.stepModeActive ? camZ : fltZ
-      const d = rotateY(targetPos.x - navX, targetPos.z - navZ, -state.navYawFix)
-      arTX = camRealX + d.x
-      arTZ = camRealZ + d.z
+      const ar = positioning.getTargetArWorldXZ(targetPos.x, targetPos.z)
+      arTX = ar.x
+      arTZ = ar.z
       state.arTargetPose = {eid: activeStop.eid, x: arTX, z: arTZ}
     } else {
       state.arTargetPose = null
