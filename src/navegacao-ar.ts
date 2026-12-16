@@ -111,6 +111,7 @@ ecs.registerComponent({
     state.awaitingStartCalib = false
     state.targetBaseQuat.clear()
     state.arTargetPose = null
+    state.slowCamY = null
     state.exitSkipped = false
     state.navGridVersion = 0
     state.lastPathGridVersion = -1
@@ -558,7 +559,18 @@ ecs.registerComponent({
     const offRoute = state.currentWaypoints.length >= 2
       ? projectOntoPath(state.currentWaypoints, {x: camX, z: camZ}).dist
       : Infinity
-    state.displayPos = {x: camX, y: camY, z: camZ}
+    // Eixo vertical bloqueado. O SLAM deriva lentamente na vertical (a câmara
+    // "sobe" com o tempo): o minimapa usava essa altura (afastava-se cada vez
+    // mais) e os logos ficavam à altura do editor (pareciam afundar no chão).
+    // - minimapa: altura fixa (altura da câmara no editor)
+    // - logos AR: acompanham a deriva, medida pela média lenta (~3 s) da altura
+    //   do telemóvel face à altura inicial (o tracking "responsive" começa à
+    //   altura da câmara do editor). Passadas e movimentos curtos não contam.
+    const baseY = positioning.startPos?.y ?? camY
+    if (state.slowCamY == null) state.slowCamY = camY
+    state.slowCamY += (camY - state.slowCamY) * (1 - Math.exp(-dt / 3))
+    const driftY = state.slowCamY - baseY
+    state.displayPos = {x: camX, y: baseY, z: camZ}
 
     // 5. Calcular caminho A* contornando os Bloqueios e paredes do mapa.
     // A rota é mantida estável: só é recalculada ao mudar de alvo, ao sair da
@@ -617,7 +629,7 @@ ecs.registerComponent({
       const ar = positioning.getTargetArWorldXZ(targetPos.x, targetPos.z)
       arTX = ar.x
       arTZ = ar.z
-      state.arTargetPose = {eid: activeStop.eid, x: arTX, z: arTZ}
+      state.arTargetPose = {eid: activeStop.eid, x: arTX, z: arTZ, dy: driftY}
     } else {
       state.arTargetPose = null
     }

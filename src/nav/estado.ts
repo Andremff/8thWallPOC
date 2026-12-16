@@ -161,7 +161,9 @@ export const state = {
   // Rotação original (do editor) de cada modelo de alvo, para os virar para o utilizador
   targetBaseQuat: new Map<any, {x: number, y: number, z: number, w: number}>(),
   // Posição do modelo do alvo ativo no referencial do tracking (vista AR)
-  arTargetPose: null as null | {eid: any, x: number, z: number},
+  arTargetPose: null as null | {eid: any, x: number, z: number, dy: number},
+  // Altura do telemóvel no tracking, filtrada lentamente (deriva vertical)
+  slowCamY: null as null | number,
 
   // Mensagem final de Saída
   exitOverlayEl: null as HTMLDivElement | null,

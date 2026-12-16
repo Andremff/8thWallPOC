@@ -404,13 +404,16 @@ export const installRendererHook = (world: any) => {
     // editor, ex.: depois de recomeçar a experiência noutro ponto da loja).
     let shiftedTarget: any = null
     let shiftDX = 0
+    let shiftDY = 0
     let shiftDZ = 0
-    const applyTargetShift = (obj: any, dx: number, dz: number) => {
+    const applyTargetShift = (obj: any, dx: number, dy: number, dz: number) => {
       if (obj.matrixAutoUpdate !== false) {
         obj.position.x += dx
+        obj.position.y += dy
         obj.position.z += dz
       } else {
         obj.matrix.elements[12] += dx
+        obj.matrix.elements[13] += dy
         obj.matrix.elements[14] += dz
       }
       obj.updateMatrixWorld?.(true)
@@ -422,17 +425,18 @@ export const installRendererHook = (world: any) => {
         tObj.updateMatrixWorld?.(true)
         const wp = tObj.position.clone().setFromMatrixPosition(tObj.matrixWorld)
         shiftDX = tPose.x - wp.x
+        shiftDY = Number.isFinite(tPose.dy) ? tPose.dy : 0
         shiftDZ = tPose.z - wp.z
-        if (Math.abs(shiftDX) > 1e-4 || Math.abs(shiftDZ) > 1e-4) {
+        if (Math.abs(shiftDX) > 1e-4 || Math.abs(shiftDY) > 1e-4 || Math.abs(shiftDZ) > 1e-4) {
           shiftedTarget = tObj
-          applyTargetShift(tObj, shiftDX, shiftDZ)
+          applyTargetShift(tObj, shiftDX, shiftDY, shiftDZ)
         }
       }
     }
     try {
       originalRender(renderScene, camera)
     } finally {
-      if (shiftedTarget) applyTargetShift(shiftedTarget, -shiftDX, -shiftDZ)
+      if (shiftedTarget) applyTargetShift(shiftedTarget, -shiftDX, -shiftDY, -shiftDZ)
     }
 
     // Leitor de QR sem <video> acessível: captura o canvas logo após a
