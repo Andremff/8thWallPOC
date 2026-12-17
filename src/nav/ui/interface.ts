@@ -38,6 +38,7 @@ export const removeUI = () => {
   document.getElementById(UI_ID)?.remove()
   state.toastEl = null
   state.qrBtnEl = null
+  state.trailBtnEl = null
   state.scannerOverlayEl = null
   state.scannerStep1El = null
   state.scannerStep2El = null

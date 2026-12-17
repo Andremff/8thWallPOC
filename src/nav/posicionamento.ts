@@ -1,6 +1,5 @@
 import {clamp, extractStableHorizonForward, normalizeAngle, quatAngularDistRad, rotateY} from './matematica'
 import type {CalibrationRequest, PendingStep, Quat4, RawCameraPose, SmoothedPose, StepPhase, Vec2} from './tipos'
-import {onTrackingStatus} from './tracking'
 
 // -----------------------------------------------------------------------------
 // Motor de posicionamento (versão do Diogo): SLAM + passos (PDR)

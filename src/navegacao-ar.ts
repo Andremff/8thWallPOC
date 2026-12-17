@@ -12,6 +12,7 @@ import {computePathAStar, getSteeringWaypoint, optimizeProductStopsOrder, pathLe
 import {installKeyboard, removeKeyboard, updateKeyboardMovement} from './nav/teclado'
 import type {ActiveStop, DirectionMode, QrStation, WorldPoint} from './nav/tipos'
 import {installTrackingListener, removeTrackingListener, updateTrackingBanner} from './nav/tracking'
+import {disposeArTrail, hideArTrail, resolveArrowMode, setArTrailGreen, updateArTrail, updateTrailButton} from './nav/trilho'
 import {getArrowSvg, showExitFinishedModal, showProductCheckinTicket, syncDropdownOptions, updateCheckinAutoDismiss, updateProductCard, updateSkipExitButton} from './nav/ui/fluxo'
 import {createUI, removeUI} from './nav/ui/interface'
 
@@ -59,6 +60,9 @@ ecs.registerComponent({
     distanciaVerde: ecs.f32,
     distanciaChegada: ecs.f32,
     alvosVirados: ecs.boolean,
+    trilhoSetas: ecs.boolean,
+    alturaTrilho: ecs.f32,
+    inclinacaoTrilho: ecs.f32,
     offsetRotacaoAlvo: ecs.f32,
     modoPassos: ecs.boolean,
     modoHibrido: ecs.boolean,
@@ -88,6 +92,9 @@ ecs.registerComponent({
     distanciaVerde: 4,
     distanciaChegada: 1.5,
     alvosVirados: true,
+    trilhoSetas: false,
+    alturaTrilho: -0.2,
+    inclinacaoTrilho: 20,
     offsetRotacaoAlvo: 0,
     modoPassos: false,
     modoHibrido: true,
@@ -181,6 +188,7 @@ ecs.registerComponent({
     stopStepListener()
     restoreRenderer()
     disposeMinimapRouteVisual(world)
+    disposeArTrail(world)
     removeUI()
   },
 
@@ -219,6 +227,9 @@ ecs.registerComponent({
       distanciaVerde,
       distanciaChegada,
       alvosVirados,
+      trilhoSetas,
+      alturaTrilho,
+      inclinacaoTrilho,
       offsetRotacaoAlvo,
       modoPassos,
       modoHibrido,
@@ -618,6 +629,24 @@ ecs.registerComponent({
       if (!state.routeLineMesh) state.routeVisualDirty = true
     }
 
+    // Trilho de setas na vista AR (em vez da seta única): mesmo caminho do
+    // minimapa; sem rota calculada, linha reta até ao alvo.
+    const arrowMode = resolveArrowMode(trilhoSetas)
+    if (arrowMode !== state.arrowMode) {
+      state.arrowMode = arrowMode
+      updateTrailButton()
+    }
+    if (state.arrowMode === 'trilho') {
+      const trailPath = remainingPath.length >= 2
+        ? remainingPath
+        : [{x: camX, z: camZ}, {x: targetPos.x, z: targetPos.z}]
+      updateArTrail(world, trailPath, state.slowCamY ?? camY,
+        Number.isFinite(alturaTrilho) ? alturaTrilho : -0.2,
+        Number.isFinite(inclinacaoTrilho) ? inclinacaoTrilho : 20)
+    } else {
+      hideArTrail()
+    }
+
     const nextTurnPoint = getSteeringWaypoint(remainingPath, 1.45)
 
     // 5a. Posição do modelo do alvo na vista AR: a posição no mapa é
@@ -755,6 +784,7 @@ ecs.registerComponent({
     const nearTarget = arrivedNow || dist <= greenRange
     setArrowGreen(state.arrowObject, nearTarget)
     setRouteLineGreen(nearTarget)
+    setArTrailGreen(nearTarget)
 
     updateCheckinAutoDismiss(world, camX, camZ, now)
 

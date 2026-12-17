@@ -3,6 +3,7 @@ import {state} from '../estado'
 import {requestStepPermission, updateStepUi} from '../passos'
 import {openScanner} from '../qr'
 import {updateTrackingBanner} from '../tracking'
+import {toggleArrowMode, updateTrailButton} from '../trilho'
 import {getArrowSvg, selectStop} from './fluxo'
 
 // -----------------------------------------------------------------------------
@@ -232,9 +233,35 @@ export const buildTopBar = (root: HTMLDivElement) => {
     openScanner()
   })
 
+  // Alterna entre a seta única e o trilho de setas na vista AR
+  state.trailBtnEl = document.createElement('button')
+  state.trailBtnEl.type = 'button'
+  state.trailBtnEl.title = 'Seta única / trilho de setas'
+  state.trailBtnEl.setAttribute('aria-label', 'Trilho de setas')
+  state.trailBtnEl.innerHTML = `
+    <svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true">
+      <path d="M1 12 L5 2 L9 12 M9 12 L13 2 L17 12" fill="none" stroke="currentColor"
+        stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`
+  state.trailBtnEl.style.cssText = `
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(245, 197, 24, 0.6);
+    background: rgba(16, 18, 22, 0.82);
+    color: #f5c518;
+    cursor: pointer;
+    pointer-events: auto;
+    touch-action: manipulation;
+  `
+  state.trailBtnEl.addEventListener('click', () => toggleArrowMode())
+  updateTrailButton()
+
   const subRow = document.createElement('div')
   subRow.style.cssText = 'display: flex; align-items: center; justify-content: center; gap: 8px; max-width: 100%;'
-  subRow.append(compactDropdownWrap, state.qrBtnEl)
+  subRow.append(compactDropdownWrap, state.qrBtnEl, state.trailBtnEl)
 
   state.toastEl = document.createElement('div')
   state.toastEl.style.cssText = `

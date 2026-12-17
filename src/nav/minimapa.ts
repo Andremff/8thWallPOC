@@ -3,6 +3,7 @@ import {state} from './estado'
 import {ARROW_GREEN, ARROW_GREEN_EMISSIVE} from './feedback'
 import {captureSourceToQrCanvas} from './qr'
 import type {WorldPoint} from './tipos'
+import {singleArrowVisible, trailVisible} from './trilho'
 
 // -----------------------------------------------------------------------------
 // Linha Amarela do Percurso no Minimapa 3D
@@ -286,6 +287,7 @@ export const renderMinimapPass = (
 
     if (state.mapObject) state.mapObject.visible = true
     if (state.arrowObject) state.arrowObject.visible = false
+    if (state.arTrailMesh) state.arTrailMesh.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = state.currentWaypoints.length >= 2
 
     scene.background = null
@@ -321,9 +323,8 @@ export const renderMinimapPass = (
 
     if (state.mapObject) state.mapObject.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = false
-    if (state.arrowObject) {
-      state.arrowObject.visible = !state.exitReached && !state.scannerOpen && !state.awaitingStartCalib
-    }
+    if (state.arrowObject) state.arrowObject.visible = singleArrowVisible()
+    if (state.arTrailMesh) state.arTrailMesh.visible = trailVisible()
   }
 }
 
@@ -389,9 +390,8 @@ export const installRendererHook = (world: any) => {
 
     if (state.mapObject) state.mapObject.visible = false
     if (state.routeLineMesh) state.routeLineMesh.visible = false
-    if (state.arrowObject) {
-      state.arrowObject.visible = !state.exitReached && !state.scannerOpen && !state.awaitingStartCalib
-    }
+    if (state.arrowObject) state.arrowObject.visible = singleArrowVisible()
+    if (state.arTrailMesh) state.arTrailMesh.visible = trailVisible()
 
     // O modelo do alvo está no referencial do mapa; a câmara AR está no do
     // tracking. Só durante a renderização AR, o modelo é colocado na posição

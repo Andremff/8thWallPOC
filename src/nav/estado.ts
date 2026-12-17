@@ -162,6 +162,14 @@ export const state = {
   targetBaseQuat: new Map<any, {x: number, y: number, z: number, w: number}>(),
   // Posição do modelo do alvo ativo no referencial do tracking (vista AR)
   arTargetPose: null as null | {eid: any, x: number, z: number, dy: number},
+  // Seta única ou trilho de setas na vista AR (nav/trilho.ts)
+  arrowMode: 'unica' as 'unica' | 'trilho',
+  arrowModeUser: undefined as undefined | null | 'unica' | 'trilho', // escolha no botão
+  trailBtnEl: null as HTMLButtonElement | null,
+  arTrailMesh: null as any,
+  arTrailGeo: null as any,
+  arTrailMat: null as any,
+  arTrailCount: 0,
   // Altura do telemóvel no tracking, filtrada lentamente (deriva vertical)
   slowCamY: null as null | number,
 

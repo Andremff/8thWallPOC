@@ -335,7 +335,7 @@
               "type": "entity",
               "id": "ba658889-66c9-41fc-aabc-c10488bcd2c8"
             },
-            "inclinacaoSeta": 18,
+            "inclinacaoSeta": 11,
             "distanciaSeta": 1.8,
             "suavizacao": 5,
             "pontoQR1": {
@@ -346,7 +346,10 @@
             "modoPassos": true,
             "offsetRotacaoAlvo": 180,
             "comprimentoPasso": 0.65,
-            "sensibilidadePasso": 0.3
+            "sensibilidadePasso": 0.3,
+            "trilhoSetas": false,
+            "alturaTrilho": -0.1,
+            "inclinacaoTrilho": 15
           }
         }
       },
